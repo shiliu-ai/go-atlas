@@ -143,10 +143,22 @@ i18n:
   default: "en"             # 默认语言标签，如 "en"、"zh-Hans"
 
 auth:
-  secret: "change-me"
+  secret: "change-me-openssl-rand-base64-48"  # HS256 共享密钥，至少 32 字节
   issuer: "my-service"
-  access_expire: 2h
-  refresh_expire: 168h
+  audience: ["my-service"]  # 仅这些受众的令牌会被接受
+  access_expire: 15m
+  refresh_expire: 168h      # 滑动窗口，每次轮换重新计算
+  refresh_absolute_expire: 720h  # 单次登录的绝对上限；填 -1 表示不限
+  leeway: 30s               # 允许的时钟偏移
+  # signing_method: "HS256" # 令牌跨服务传递时改用 RS256/ES256/EdDSA
+  # private_key: "/etc/atlas/jwt-key.pem"
+  # public_key: "/etc/atlas/jwt-pub.pem"
+  # key_id: "v2"            # "kid" 头，配置 keys: 后必填
+  # keys:                   # 仅用于验签的历史密钥，支持轮换
+  #   - id: "v1"
+  #     secret: "上一版密钥，同样至少 32 字节"
+  # disable_revocation_check: false
+  # revocation_fail_open: false
 
 databases:
   default:
@@ -240,15 +252,27 @@ middleware:
 
 ### 认证
 
-基于 JWT 的认证体系，支持 access/refresh 令牌对，HS256/384/512 签名算法。
+基于 JWT 的认证体系：access/refresh 令牌对、refresh token 轮换与重放检测、
+令牌吊销。签名算法支持 HS256/384/512、RS256/384/512、PS256/384/512、
+ES256/384/512 与 EdDSA，并支持基于 `kid` 的密钥轮换。
+
+```yaml
+auth:
+  secret: "..."
+  store:
+    driver: "redis"        # redis | memory | none（默认）
+    addr: "127.0.0.1:6379"
+```
 
 ```go
+// Store 是轮换、重放检测和吊销的前提。
+// 不配置 Store 时，Pillar 只做无状态的签发与校验。
 a := atlas.New("my-service", auth.Pillar())
 
 jwt := auth.Of(a)
 
-// 生成令牌对
-pair, err := jwt.GeneratePair(userID, map[string]any{"role": "admin"})
+// 开启一个会话
+pair, err := jwt.GeneratePair(ctx, userID, map[string]any{"role": "admin"})
 
 // 保护路由
 a.Route(func(r *gin.RouterGroup) {
@@ -261,6 +285,134 @@ a.Route(func(r *gin.RouterGroup) {
     })
 })
 ```
+
+**刷新与轮换。** `Refresh` 会消费掉传入的 refresh token 并返回新的令牌对，
+遵循 RFC 9700（OAuth 2.0 安全最佳实践）：
+
+```go
+pair, err := jwt.Refresh(ctx, presentedRefreshToken)
+```
+
+重复提交已被消费的 refresh token 会被判定为凭证泄露而非重试：整个令牌家族被
+吊销，各方都需要重新登录 —— 这正是 refresh token 被窃取后限制损失的手段。
+此时 `Refresh` 返回 `ErrRefreshReused`。
+
+由此客户端需要遵守一份比较严格的约定，值得明确交代给客户端开发者：先持久化新
+令牌对再使用；刷新失败一律当作「重新登录」处理，不要拿旧令牌重试；并发刷新必须
+串行化。响应在网络中丢失后的重试，和真正的重放在服务端无法区分，两者都会导致会话
+被终止。
+
+**刷新时重新校验用户状态。** 默认情况下，登录时写入的 metadata 会随每次轮换
+一路带下去，因此被降权或被停用的用户仍能继续签出带旧权限的 access token。
+注册 loader 可在刷新时重新加载：
+
+```go
+auth.Pillar(
+    auth.WithClaimsLoader(func(ctx context.Context, userID string) (map[string]any, error) {
+        u, err := users.Load(ctx, userID)   // 返回 error 即中止本次刷新
+        if err != nil {
+            return nil, err
+        }
+        return map[string]any{"role": u.Role}, nil
+    }),
+)
+```
+
+**按 client 区分会话时长。** 浏览器是别人也可能坐下来用的共享界面，会话就该短；
+CLI 和 connector 是存在 OS keychain 里的、针对某台机器的一次性明确授权，装一次
+就该一直能用。给每个 client 配自己的窗口：
+
+```yaml
+auth:
+  refresh_expire: 168h            # 浏览器：7 天
+  refresh_absolute_expire: 720h   # 30 天
+  clients:
+    - id: "acme-cli"
+      refresh_expire: 2160h            # 90 天
+      refresh_absolute_expire: 2160h
+```
+
+```go
+jwt.GeneratePair(ctx, userID, metadata, auth.WithClient("acme-cli"))
+```
+
+client id 会随 refresh token 一起记录，所以之后每次经 `Refresh` 轮换都会解析到
+同一套策略 —— 登录时传一次 `WithClient`，窗口就不会在第一次轮换时悄悄塌回默认值。
+未设置的字段继承顶层配置；未注册的 id 直接报错，而不是静默退回默认；窗口长于它
+**继承来的**上限时，会在启动时报错，而不是被悄悄截断。
+
+长会话本身是主流做法 —— Keycloak、Auth0、Okta、Cognito 都把时长挂在注册的 client
+上 —— 但 RFC 9700 要求 public client 的 refresh token 要么做轮换加重放检测，要么
+绑定持有者。在用上以月计的窗口之前先配好 Store，让这个授权可以被列出和撤销，而不是
+只能等它自己过期。
+
+**吊销。** access token 是自包含的，吊销必须依赖 Store。配置 Store 后，
+中间件会在每个请求上检查：
+
+```go
+jwt.Logout(ctx, refreshToken)     // 结束当前会话
+jwt.RevokeSession(ctx, sessionID) // 按 "sid" claim 结束指定会话
+jwt.RevokeAll(ctx, userID)        // 全端下线（改密码等场景）
+```
+
+这会给每个请求增加一次 Store 往返；设置 `disable_revocation_check: true`
+可以省掉它，代价是放弃上述保证。Store 不可用时默认拒绝请求，
+设置 `revocation_fail_open: true` 可改为优先保证可用性。
+
+如果进程里已经有一个 Redis 客户端，直接复用它的连接池即可，无需再拨一条连接：
+`auth.Pillar(auth.WithRedisClient(rdb))`。其他形态的存储 —— 数据库表、
+测试用的假实现 —— 通过 `auth.WithStore` 注入。
+
+**签名密钥。** `HS256` 是对称密钥：任何能验签的服务同样能伪造令牌。
+一旦令牌需要跨服务传递，就应改用非对称算法，并且只把公钥下发给验签方：
+
+```yaml
+auth:
+  signing_method: "ES256"
+  private_key: "/etc/atlas/jwt-key.pem"   # 签发方
+  # public_key: "/etc/atlas/jwt-pub.pem"  # 验签方，无法签发
+  key_id: "v2"
+  keys:                                   # 旧密钥在存量令牌过期前继续验签
+    - id: "v1"
+      public_key: "/etc/atlas/jwt-pub-v1.pem"
+```
+
+`keys` 中的条目不写 `method` 时会继承外层的 `signing_method`，因此从对称密钥
+迁移到非对称算法时，必须显式写明旧密钥用的算法：
+
+```yaml
+auth:
+  signing_method: "ES256"
+  private_key: "/etc/atlas/jwt-key.pem"
+  key_id: "v2"
+  keys:
+    - id: "v1"
+      method: "HS256"                     # 旧密钥使用的算法
+      secret: "上一版密钥，同样至少 32 字节"
+```
+
+密钥材料在启动时校验，而不是等到第一个请求：HMAC 密钥至少 32 字节，
+RSA 密钥至少 2048 位（RFC 7518 §3.3），ECDSA 密钥必须落在算法指定的曲线上
+—— `ES256` 对应 P-256，`ES384` 对应 P-384，`ES512` 对应 P-521。
+
+不中断在线用户地轮换密钥：把新密钥配成 active 并指定新的 `key_id`，
+把旧密钥移入 `keys`，等 `refresh_expire` 时长过去后再删除旧条目。
+
+这个"等存量令牌自然过期"的做法只适用于**计划内**轮换。如果轮换的原因是密钥泄露，
+就不要把旧密钥放进 `keys` —— 能用它验签就能用它伪造，旧密钥必须立即下线，
+由此产生的强制重新登录正是目的本身。
+
+> **升级说明。** 本次改动有意破坏了存量令牌与配置的兼容性。旧版本签发的令牌
+> 没有 `typ` claim，会被拒绝，客户端需要重新登录一次。`GeneratePair` 新增了
+> `context.Context` 参数。HS256 密钥短于 32 字节会在启动时报错。
+> `access_expire` 的默认值由 2h 改为 15m。原先「`jwt.Parse(refreshToken)`
+> 之后再 `GeneratePair`」的写法由 `jwt.Refresh` 取代。位数不足的 RSA 密钥、
+> 与算法不匹配的 ECDSA 曲线同样会在启动时报错。
+>
+> 需要逐个服务灰度升级？**先升签发方**。新版签出的令牌在仍跑旧版的服务上能正常
+> 验证 —— 新增的 `typ`/`sid`/`jti`/`aud` 会被不认识它们的验证方直接忽略；反过来
+> 不成立，因为新版解析强制要求 `typ`。签发的令牌有意不带 `nbf`，因此验证方的时钟
+> 即使落后于签发方也不会误拒。
 
 ### 数据库
 

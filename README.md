@@ -143,10 +143,22 @@ i18n:
   default: "en"             # default language tag, e.g. "en", "zh-Hans"
 
 auth:
-  secret: "change-me"
+  secret: "change-me-openssl-rand-base64-48"  # HS256 shared secret, minimum 32 bytes
   issuer: "my-service"
-  access_expire: 2h
-  refresh_expire: 168h
+  audience: ["my-service"]  # tokens are only accepted by these audiences
+  access_expire: 15m
+  refresh_expire: 168h      # sliding, renewed on each rotation
+  refresh_absolute_expire: 720h  # hard cap on one login; -1 disables
+  leeway: 30s               # tolerated clock drift
+  # signing_method: "HS256" # RS256/ES256/EdDSA when tokens cross services
+  # private_key: "/etc/atlas/jwt-key.pem"
+  # public_key: "/etc/atlas/jwt-pub.pem"
+  # key_id: "v2"            # "kid" header, required once keys: is used
+  # keys:                   # verification-only keys, for rotation
+  #   - id: "v1"
+  #     secret: "the-previous-secret-at-least-32-bytes"
+  # disable_revocation_check: false
+  # revocation_fail_open: false
 
 databases:
   default:
@@ -240,15 +252,28 @@ Environment variables are also supported with the `APP_` prefix (configurable vi
 
 ### Authentication
 
-JWT-based auth with access/refresh token pairs. HS256/384/512 signing.
+JWT auth with access/refresh token pairs, refresh-token rotation with
+replay detection, and revocation. HS256/384/512, RS256/384/512,
+PS256/384/512, ES256/384/512 and EdDSA signing, with `kid`-based key
+rotation.
+
+```yaml
+auth:
+  secret: "..."
+  store:
+    driver: "redis"        # redis | memory | none (default)
+    addr: "127.0.0.1:6379"
+```
 
 ```go
+// The Store is what enables rotation, replay detection and revocation.
+// Without one the Pillar issues and validates tokens statelessly.
 a := atlas.New("my-service", auth.Pillar())
 
 jwt := auth.Of(a)
 
-// Generate token pair
-pair, err := jwt.GeneratePair(userID, map[string]any{"role": "admin"})
+// Start a session
+pair, err := jwt.GeneratePair(ctx, userID, map[string]any{"role": "admin"})
 
 // Protect routes
 a.Route(func(r *gin.RouterGroup) {
@@ -261,6 +286,153 @@ a.Route(func(r *gin.RouterGroup) {
     })
 })
 ```
+
+**Refresh rotation.** `Refresh` spends the presented refresh token and
+returns a new pair, following RFC 9700 (OAuth 2.0 Security BCP):
+
+```go
+pair, err := jwt.Refresh(ctx, presentedRefreshToken)
+```
+
+Presenting a spent token is read as a compromise, not a retry — the whole
+token family is revoked and every party re-authenticates, which is what
+limits the damage when a refresh token is stolen. `Refresh` returns
+`ErrRefreshReused` in that case.
+
+That makes the client contract strict, and worth stating explicitly to
+whoever writes the client: persist the new pair before acting on it, treat
+any refresh failure as "re-authenticate" rather than "retry with the old
+token", and serialize concurrent refreshes. A retry after a lost response
+is indistinguishable from a replay and ends the session either way.
+
+**Re-checking user state.** By default the metadata captured at login
+rides along through every rotation, so a demoted or suspended user keeps
+minting access tokens with their old privileges. Register a loader to
+re-read it:
+
+```go
+auth.Pillar(
+    auth.WithClaimsLoader(func(ctx context.Context, userID string) (map[string]any, error) {
+        u, err := users.Load(ctx, userID)   // returning an error aborts the refresh
+        if err != nil {
+            return nil, err
+        }
+        return map[string]any{"role": u.Role}, nil
+    }),
+)
+```
+
+**Per-client session lifetimes.** A browser is a shared surface someone
+else may sit down at, so its session is short. A CLI or connector is a
+deliberate per-machine grant kept in the OS keychain, installed once and
+expected to keep working. Give each client its own window:
+
+```yaml
+auth:
+  refresh_expire: 168h            # browsers: 7 days
+  refresh_absolute_expire: 720h   # 30 days
+  clients:
+    - id: "acme-cli"
+      refresh_expire: 2160h            # 90 days
+      refresh_absolute_expire: 2160h
+```
+
+```go
+jwt.GeneratePair(ctx, userID, metadata, auth.WithClient("acme-cli"))
+```
+
+The client id is recorded with the refresh token, so every later rotation
+through `Refresh` resolves the same policy — pass `WithClient` at login
+and the window cannot silently collapse to the default one on the first
+rotation. Unset fields inherit the top-level values, an unregistered id is
+an error rather than a quiet fall back to the defaults, and a window
+longer than the cap it would *inherit* is rejected at startup instead of
+being silently truncated to it.
+
+Long sessions are mainstream — Keycloak, Auth0, Okta and Cognito all hang
+lifetimes off the registered client — but RFC 9700 asks that a public
+client's refresh token be rotated with replay detection or
+sender-constrained. Configure a Store before leaning on a months-long
+window, so the grant can be listed and revoked rather than merely waited
+out.
+
+**Revocation.** Access tokens are self-contained, so revocation needs the
+Store. With one configured, the middleware checks every request:
+
+```go
+jwt.Logout(ctx, refreshToken)     // end this session
+jwt.RevokeSession(ctx, sessionID) // end one session by its "sid" claim
+jwt.RevokeAll(ctx, userID)        // sign out everywhere (password change)
+```
+
+That costs one Store round trip per request; set
+`disable_revocation_check: true` to trade those guarantees away. A Store
+outage rejects requests by default — set `revocation_fail_open: true` to
+prefer availability instead.
+
+Already have a Redis client open? Share its pool instead of dialling a
+second one: `auth.Pillar(auth.WithRedisClient(rdb))`. Any other backing
+store — a database table, a fake in tests — goes in through
+`auth.WithStore`.
+
+**Signing keys.** `HS256` is a shared secret: every service that can verify
+a token can also mint one. Once tokens cross a service boundary, sign with
+an asymmetric method and give the verifiers only the public half:
+
+```yaml
+auth:
+  signing_method: "ES256"
+  private_key: "/etc/atlas/jwt-key.pem"   # issuing service
+  # public_key: "/etc/atlas/jwt-pub.pem"  # verifying services, cannot sign
+  key_id: "v2"
+  keys:                                   # accept the previous key while it drains
+    - id: "v1"
+      public_key: "/etc/atlas/jwt-pub-v1.pem"
+```
+
+An entry in `keys` inherits `signing_method` unless it sets its own, so
+migrating off a shared secret means naming it:
+
+```yaml
+auth:
+  signing_method: "ES256"
+  private_key: "/etc/atlas/jwt-key.pem"
+  key_id: "v2"
+  keys:
+    - id: "v1"
+      method: "HS256"                     # the algorithm the old key used
+      secret: "the-previous-secret-at-least-32-bytes"
+```
+
+Key material is checked at startup, not at the first request: HMAC secrets
+must be at least 32 bytes, RSA keys at least 2048 bits (RFC 7518 §3.3),
+and an ECDSA key must be on the curve its algorithm names — `ES256`
+wants P-256, `ES384` P-384, `ES512` P-521.
+
+To rotate without logging anyone out: add the new key as the active one
+with a fresh `key_id`, move the old key into `keys`, and drop it once
+`refresh_expire` has elapsed.
+
+That draining period applies to a *scheduled* rotation. If you are rotating
+because the key leaked, do not put it in `keys` at all — anything that can
+verify with a key can forge with it, so the old key goes immediately and
+the forced re-login is the whole point.
+
+> **Upgrading.** This release breaks existing tokens and configuration by
+> design. Tokens issued by earlier versions carry no `typ` claim and are
+> rejected, so clients re-authenticate once. `GeneratePair` now takes a
+> `context.Context`. HS256 secrets shorter than 32 bytes are a startup
+> error. `access_expire` now defaults to 15m rather than 2h.
+> `jwt.Parse(refreshToken)` followed by `GeneratePair` is replaced by
+> `jwt.Refresh`. Undersized RSA keys and mismatched ECDSA curves are
+> startup errors too.
+>
+> Upgrading one service at a time? Upgrade the **issuer first**. Tokens
+> minted here validate on services still running an older version — the
+> new `typ`/`sid`/`jti`/`aud` claims are simply ignored by a verifier that
+> does not look for them — while the reverse does not hold, since the new
+> parser requires `typ`. Issued tokens deliberately carry no `nbf`, so a
+> verifier whose clock trails the issuer's does not reject them.
 
 ### Database
 
