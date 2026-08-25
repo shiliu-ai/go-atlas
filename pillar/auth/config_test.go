@@ -28,6 +28,10 @@ auth:
   keys:
     - id: "v1"
       secret: "fedcba9876543210fedcba9876543210"
+  clients:
+    - id: "my-cli"
+      refresh_expire: 2160h
+      refresh_absolute_expire: 2160h
   header_name: "X-Authorization-Token"
   disable_revocation_check: true
   revocation_fail_open: true
@@ -77,6 +81,13 @@ auth:
 	}
 	if len(cfg.Keys) != 1 || cfg.Keys[0].ID != "v1" || cfg.Keys[0].Secret == "" {
 		t.Errorf("keys = %+v, want one fully populated entry", cfg.Keys)
+	}
+	if len(cfg.Clients) != 1 || cfg.Clients[0] != (ClientConfig{
+		ID:                    "my-cli",
+		RefreshExpire:         2160 * time.Hour,
+		RefreshAbsoluteExpire: 2160 * time.Hour,
+	}) {
+		t.Errorf("clients = %+v, want one fully populated entry", cfg.Clients)
 	}
 	if got, want := cfg.HeaderName, "X-Authorization-Token"; got != want {
 		t.Errorf("header_name = %q, want %q", got, want)

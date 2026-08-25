@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	aerrors "github.com/shiliu-ai/go-atlas/aether/errors"
 	"github.com/shiliu-ai/go-atlas/aether/log"
 )
 
@@ -107,11 +108,25 @@ func (j *JWT) Refresh(ctx context.Context, refreshToken string) (*TokenPair, err
 		return nil, ErrTokenRevoked
 	}
 
+	// The session keeps the policy it was opened under. Resolving it from
+	// the record rather than the defaults is what stops a CLI session from
+	// silently collapsing to the browser window on its first rotation.
+	//
+	// A policy that has since been removed from the config is reported as a
+	// 401, not as the internal error lookup returns: the same condition is a
+	// programming mistake at issue time but an ordinary end-of-session here,
+	// and a client told "500" would keep retrying a session that can never
+	// come back.
+	policy, err := j.policies.lookup(rec.ClientID)
+	if err != nil {
+		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrClientUnregistered.Message(), err)
+	}
+
 	familyStart := rec.FamilyIssuedAt
 	if familyStart.IsZero() {
 		familyStart = rec.IssuedAt
 	}
-	return j.issuePair(ctx, rec.UserID, metadata, rec.FamilyID, familyStart, time.Now())
+	return j.issuePair(ctx, rec.UserID, metadata, policy, rec.FamilyID, familyStart, time.Now())
 }
 
 // Logout revokes the session the given refresh token belongs to. It works
@@ -142,9 +157,12 @@ func (j *JWT) RevokeSession(ctx context.Context, sessionID string) error {
 	if j.store == nil {
 		return ErrNoStore
 	}
-	// The tombstone must outlive every token in the family; the newest
-	// possible one expires RefreshExpire from now.
-	return j.store.RevokeFamily(ctx, sessionID, j.cfg.RefreshExpire)
+	// The tombstone must outlive every token in the family. RevokeSession
+	// is given only an id, so it cannot know which client's policy the
+	// session runs under and has to assume the longest — sizing it for the
+	// default window would let a 90-day CLI session outlive the record of
+	// its own revocation.
+	return j.store.RevokeFamily(ctx, sessionID, j.policies.maxRefreshTTL)
 }
 
 // RevokeAll invalidates every token issued to a user up to now — the
@@ -159,7 +177,9 @@ func (j *JWT) RevokeAll(ctx context.Context, userID string) error {
 	if j.store == nil {
 		return ErrNoStore
 	}
-	return j.store.RevokeUserBefore(ctx, userID, time.Now(), j.cfg.RefreshExpire)
+	// Sized for the longest-lived client, for the same reason as
+	// RevokeSession: this marker has to outlast every token it suppresses.
+	return j.store.RevokeUserBefore(ctx, userID, time.Now(), j.policies.maxRefreshTTL)
 }
 
 // revoked reports whether a session or its user has been revoked.
@@ -188,7 +208,7 @@ func (j *JWT) revokeFamilyOnReuse(ctx context.Context, rec RefreshRecord) {
 	if rec.FamilyID == "" {
 		return
 	}
-	err := j.store.RevokeFamily(ctx, rec.FamilyID, j.cfg.RefreshExpire)
+	err := j.store.RevokeFamily(ctx, rec.FamilyID, j.policies.maxRefreshTTL)
 	if j.logger == nil {
 		return
 	}

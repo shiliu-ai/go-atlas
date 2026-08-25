@@ -83,6 +83,13 @@ type Config struct {
 	PublicKey string `mapstructure:"public_key"`
 	// KeyID is the "kid" header stamped on issued tokens.
 	KeyID string `mapstructure:"key_id"`
+	// Clients gives named clients session lifetimes of their own, selected
+	// at issue time with WithClient. Use it when one deployment serves
+	// surfaces that deserve different windows — a browser session measured
+	// in days alongside a CLI or connector grant measured in months.
+	// Unset fields on a client inherit the values above.
+	Clients []ClientConfig `mapstructure:"clients"`
+
 	// Keys lists additional verification-only keys, each identified by its
 	// id. Rotating without logging everyone out means: move the current
 	// key into this list, install the new key as the active one, and drop
@@ -138,6 +145,7 @@ type Claims struct {
 type JWT struct {
 	cfg         Config
 	keys        *keyring
+	policies    *policySet
 	store       Store
 	redisClient *redis.Client
 	ownedClient *redis.Client
@@ -161,9 +169,20 @@ type TokenPair struct {
 //
 // Every rotation of that refresh token stays in the same family, which is
 // what lets a replayed token take the whole session down — see Refresh.
-func (j *JWT) GeneratePair(ctx context.Context, userID string, metadata map[string]any) (*TokenPair, error) {
+//
+// Pass WithClient to issue the session under a client's own lifetimes
+// from auth.clients; without it the top-level defaults apply.
+func (j *JWT) GeneratePair(ctx context.Context, userID string, metadata map[string]any, opts ...IssueOption) (*TokenPair, error) {
+	var o issueOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	policy, err := j.policies.resolve(o)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now()
-	return j.issuePair(ctx, userID, metadata, uuid.NewString(), now, now)
+	return j.issuePair(ctx, userID, metadata, policy, uuid.NewString(), now, now)
 }
 
 // GenerateAccess creates a single access token. It records no server-side
@@ -248,14 +267,15 @@ func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
 	return claims, nil
 }
 
-// issuePair mints an access/refresh pair for one token family. familyStart
-// is when the family's first token was issued, and bounds the refresh
-// token's expiry via RefreshAbsoluteExpire no matter how many rotations
-// have happened since.
+// issuePair mints an access/refresh pair for one token family under the
+// given session policy. familyStart is when the family's first token was
+// issued, and bounds the refresh token's expiry via the policy's absolute
+// cap no matter how many rotations have happened since.
 func (j *JWT) issuePair(
 	ctx context.Context,
 	userID string,
 	metadata map[string]any,
+	policy *sessionPolicy,
 	familyID string,
 	familyStart, now time.Time,
 ) (*TokenPair, error) {
@@ -265,8 +285,8 @@ func (j *JWT) issuePair(
 		return nil, fmt.Errorf("auth: generate access token: %w", err)
 	}
 
-	refreshExpiry := now.Add(j.cfg.RefreshExpire)
-	if limit := j.cfg.RefreshAbsoluteExpire; limit > 0 {
+	refreshExpiry := now.Add(policy.refreshExpire)
+	if limit := policy.absoluteExpire; limit > 0 {
 		if hard := familyStart.Add(limit); hard.Before(refreshExpiry) {
 			refreshExpiry = hard
 		}
@@ -288,6 +308,7 @@ func (j *JWT) issuePair(
 			JTI:            refreshJTI,
 			FamilyID:       familyID,
 			UserID:         userID,
+			ClientID:       policy.clientID,
 			IssuedAt:       now,
 			ExpiresAt:      refreshExpiry,
 			FamilyIssuedAt: familyStart,
@@ -389,5 +410,9 @@ func newJWT(cfg Config) (*JWT, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &JWT{cfg: cfg, keys: keys}, nil
+	policies, err := buildPolicies(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &JWT{cfg: cfg, keys: keys, policies: policies}, nil
 }

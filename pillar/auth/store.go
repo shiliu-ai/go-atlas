@@ -25,6 +25,12 @@ var (
 	ErrTokenRevoked = aerrors.New(aerrors.CodeUnauthorized, "token has been revoked")
 	// ErrSessionExpired means the token family reached RefreshAbsoluteExpire.
 	ErrSessionExpired = aerrors.New(aerrors.CodeUnauthorized, "session has expired, re-authentication required")
+	// ErrClientUnregistered means the session was opened under a client
+	// that no longer has an entry under auth.clients — it was removed or
+	// renamed. The session cannot be rotated on a policy that is gone, and
+	// resolving it to the defaults would silently move it onto a window it
+	// was configured out of, so the client re-authenticates instead.
+	ErrClientUnregistered = aerrors.New(aerrors.CodeUnauthorized, "session client is no longer configured, re-authentication required")
 	// ErrNoStore means refresh rotation or revocation was attempted
 	// without a Store configured on the auth Pillar.
 	ErrNoStore = aerrors.New(aerrors.CodeInternal, "auth: no token store configured")
@@ -45,6 +51,12 @@ type RefreshRecord struct {
 	FamilyID string `json:"fid"`
 	// UserID is the subject the token was issued to.
 	UserID string `json:"uid"`
+	// ClientID names the session policy this family was issued under, so
+	// every rotation reuses the same lifetimes instead of falling back to
+	// the defaults. Empty means the default policy. Records written before
+	// per-client policies existed decode to empty, which is correct: they
+	// were issued under the defaults.
+	ClientID string `json:"cid,omitempty"`
 	// IssuedAt is when this particular token was minted.
 	IssuedAt time.Time `json:"iat"`
 	// ExpiresAt is when this particular token stops being valid.

@@ -221,7 +221,7 @@ func TestPillar_AllOptionsSurviveInit(t *testing.T) {
 	if j.loader == nil {
 		t.Fatal("WithClaimsLoader did not survive Init")
 	}
-	if j.keys == nil {
+	if j.policies == nil || j.keys == nil {
 		t.Fatal("config-derived fields were not copied")
 	}
 

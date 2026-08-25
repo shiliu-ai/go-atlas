@@ -38,6 +38,13 @@ auth:
   access_expire: 15m              # short: an access token cannot be recalled early
   refresh_expire: 168h            # sliding window, renewed on each rotation
   refresh_absolute_expire: 720h   # hard cap on one login, however often it rotates
+  # Clients that deserve a window of their own — a CLI grant kept in the OS
+  # keychain, say, against a browser session. Select one at issue time with
+  # auth.WithClient("example-cli"). Unset fields inherit the values above.
+  # clients:
+  #   - id: "example-cli"
+  #     refresh_expire: 2160h            # 90d
+  #     refresh_absolute_expire: 2160h
   store:
     # Enables rotation, replay detection and revocation. "memory" keeps this
     # example dependency-free but is per-process: use "redis" for anything

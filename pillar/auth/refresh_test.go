@@ -216,7 +216,7 @@ func TestRefreshAbsoluteExpire(t *testing.T) {
 
 	// Once the family is past its deadline no further pair can be minted.
 	stale := time.Now().Add(-time.Hour)
-	if _, err := j.issuePair(ctx, "u1", nil, "fam", stale, time.Now()); !isSentinel(err, ErrSessionExpired) {
+	if _, err := j.issuePair(ctx, "u1", nil, j.policies.def, "fam", stale, time.Now()); !isSentinel(err, ErrSessionExpired) {
 		t.Fatalf("issuePair for an expired family = %v, want ErrSessionExpired", err)
 	}
 
