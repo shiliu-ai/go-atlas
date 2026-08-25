@@ -144,8 +144,10 @@ i18n:
 
 auth:
   secret: "change-me-openssl-rand-base64-48"  # HS256 共享密钥，至少 32 字节
-  issuer: "my-service"
-  audience: ["my-service"]  # 仅这些受众的令牌会被接受
+  issuer: "my-service"            # 盖在本服务签发的令牌上
+  audience: ["my-service"]        # 同上
+  valid_issuers: ["my-service"]   # 本服务验证令牌时接受的签发方
+  valid_audiences: ["my-service"] # 同上
   access_expire: 15m
   refresh_expire: 168h      # 滑动窗口，每次轮换重新计算
   refresh_absolute_expire: 720h  # 单次登录的绝对上限；填 -1 表示不限
@@ -363,6 +365,30 @@ jwt.RevokeAll(ctx, userID)        // 全端下线（改密码等场景）
 `auth.Pillar(auth.WithRedisClient(rdb))`。其他形态的存储 —— 数据库表、
 测试用的假实现 —— 通过 `auth.WithStore` 注入。
 
+**谁签的，签给谁。** `iss` 和 `aud` 在令牌的两端各有一层含义，所以各自拆成两个
+字段。`issuer` / `audience` 是本服务**签发**令牌时盖上去的；`valid_issuers` /
+`valid_audiences` 是本服务**验证**令牌时要求的。两者互不回落。
+
+```yaml
+# 签发方，同时也验证自己签的令牌：
+auth:
+  issuer: "go-account"
+  valid_issuers: ["go-account"]
+
+# 只验证 go-account 令牌的服务：
+auth:
+  valid_issuers: ["go-account"]   # issuer 留空：它不签发任何东西
+```
+
+`valid_issuers` 是列表，是为了让签发方改名不必停机 —— 过渡期两个名字都收，切完
+再删掉旧的。令牌的 `iss` 缺失或不在列表里都会被拒；列表留空则不校验签发方。
+`valid_audiences` 同理，在多个服务共用签名材料时最要紧：不设它，为其中一个服务
+签的令牌在其余所有服务上都有效。
+
+只配 `issuer` 不配 `valid_issuers` 会在启动时报错，而不是替你猜；`audience` 同理。
+同一个字段的两种读法，区别在于「这个服务到底还收不收令牌」，而猜错的那一边是静默的，
+一直到上线当天才会现形。
+
 **签名密钥。** `HS256` 是对称密钥：任何能验签的服务同样能伪造令牌。
 一旦令牌需要跨服务传递，就应改用非对称算法，并且只把公钥下发给验签方：
 
@@ -407,7 +433,9 @@ RSA 密钥至少 2048 位（RFC 7518 §3.3），ECDSA 密钥必须落在算法�
 > `context.Context` 参数。HS256 密钥短于 32 字节会在启动时报错。
 > `access_expire` 的默认值由 2h 改为 15m。原先「`jwt.Parse(refreshToken)`
 > 之后再 `GeneratePair`」的写法由 `jwt.Refresh` 取代。位数不足的 RSA 密钥、
-> 与算法不匹配的 ECDSA 曲线同样会在启动时报错。
+> 与算法不匹配的 ECDSA 曲线同样会在启动时报错。`issuer` 和 `audience` 不再决定
+> 服务接受什么，要表达这层含义需补上 `valid_issuers` / `valid_audiences`，
+> 否则服务不会启动。
 >
 > 需要逐个服务灰度升级？**先升签发方**。新版签出的令牌在仍跑旧版的服务上能正常
 > 验证 —— 新增的 `typ`/`sid`/`jti`/`aud` 会被不认识它们的验证方直接忽略；反过来

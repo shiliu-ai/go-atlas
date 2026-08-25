@@ -41,14 +41,31 @@ var (
 
 // Config holds JWT configuration.
 type Config struct {
-	// Issuer is stamped as the "iss" claim and, when set, required to
-	// match on every token parsed by this service.
+	// Issuer is stamped as the "iss" claim on tokens this service signs.
+	// It says nothing about what this service accepts — see ValidIssuers.
 	Issuer string `mapstructure:"issuer"`
-	// Audience is stamped as the "aud" claim and, when set, a token must
-	// carry at least one of these values to be accepted. Set it whenever
-	// more than one service shares signing material, otherwise a token
-	// minted for one service is valid at every other one.
+	// ValidIssuers lists the issuers this service accepts on the tokens it
+	// verifies. A token whose "iss" is absent or unlisted is rejected;
+	// leave it empty to accept any issuer.
+	//
+	// A service that signs and verifies its own tokens repeats its own
+	// Issuer here. One that only verifies another service's tokens leaves
+	// Issuer empty and names that service instead.
+	//
+	// It is a list so an issuer can be renamed without an outage: accept
+	// both names, cut over, then drop the old one.
+	ValidIssuers []string `mapstructure:"valid_issuers"`
+	// Audience is stamped as the "aud" claim on tokens this service signs,
+	// naming the services meant to accept them.
 	Audience []string `mapstructure:"audience"`
+	// ValidAudiences lists the audiences this service answers to. A token
+	// must carry at least one of them in "aud" to be accepted; a token
+	// with no "aud" at all is rejected. Leave it empty to accept any.
+	//
+	// Set it whenever more than one service shares signing material:
+	// without it, a token minted for one of them is valid at every other,
+	// and any of them can mint a token for all of them.
+	ValidAudiences []string `mapstructure:"valid_audiences"`
 
 	// AccessExpire is the access token lifetime. Defaults to 15m. Access
 	// tokens are the credential presented on every request; keep the
@@ -238,11 +255,8 @@ func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
 		jwt.WithExpirationRequired(),
 		jwt.WithLeeway(j.cfg.Leeway),
 	}
-	if j.cfg.Issuer != "" {
-		opts = append(opts, jwt.WithIssuer(j.cfg.Issuer))
-	}
-	if len(j.cfg.Audience) > 0 {
-		opts = append(opts, jwt.WithAudience(j.cfg.Audience...))
+	if len(j.cfg.ValidAudiences) > 0 {
+		opts = append(opts, jwt.WithAudience(j.cfg.ValidAudiences...))
 	}
 
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, j.keys.keyfunc, opts...)
@@ -252,6 +266,12 @@ func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
 	claims, ok := token.Claims.(*Claims)
 	if !ok || !token.Valid {
 		return nil, ErrTokenInvalid
+	}
+	// ValidIssuers is checked here rather than by the parser because
+	// jwt/v5 has no multi-issuer option; the outcome is the parser's, see
+	// checkIssuer.
+	if err := j.checkIssuer(claims); err != nil {
+		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrTokenInvalid.Message(), err)
 	}
 	if claims.UserID == "" {
 		return nil, ErrTokenInvalid
@@ -404,6 +424,10 @@ func newJWT(cfg Config) (*JWT, error) {
 	if cfg.AccessExpire > cfg.RefreshExpire {
 		return nil, fmt.Errorf("auth: access_expire (%s) must not exceed refresh_expire (%s)",
 			cfg.AccessExpire, cfg.RefreshExpire)
+	}
+
+	if err := checkIdentityConfig(cfg); err != nil {
+		return nil, err
 	}
 
 	keys, err := buildKeyring(cfg)

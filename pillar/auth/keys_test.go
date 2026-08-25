@@ -434,6 +434,7 @@ func TestDocumentedRotationConfigs(t *testing.T) {
 
 		migrated, err := newJWT(Config{
 			Issuer:        "test",
+			ValidIssuers:  []string{"test"},
 			SigningMethod: "ES256",
 			PrivateKey:    privV2,
 			KeyID:         "v2",

@@ -37,6 +37,7 @@ func bootAuth(t *testing.T, authSection string, opts ...Option) *JWT {
 const memoryStoreSection = `auth:
   secret: "0123456789abcdef0123456789abcdef"
   issuer: "authtest"
+  valid_issuers: ["authtest"]
   store:
     driver: "memory"
 `

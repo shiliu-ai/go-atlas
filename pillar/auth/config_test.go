@@ -19,6 +19,8 @@ auth:
   secret: "0123456789abcdef0123456789abcdef"
   issuer: "my-service"
   audience: ["my-service", "my-service-admin"]
+  valid_issuers: ["my-service", "my-service-legacy"]
+  valid_audiences: ["my-service"]
   access_expire: 15m
   refresh_expire: 168h
   refresh_absolute_expire: 720h
@@ -63,6 +65,15 @@ auth:
 	}
 	if got := cfg.Audience; len(got) != 2 || got[0] != "my-service" || got[1] != "my-service-admin" {
 		t.Errorf("audience = %v, want both entries", got)
+	}
+	// The verifying half decodes separately from the signing half, and
+	// deliberately holds different values here: a config that mirrored
+	// them would pass even if one key were wired to the other's field.
+	if got := cfg.ValidIssuers; len(got) != 2 || got[0] != "my-service" || got[1] != "my-service-legacy" {
+		t.Errorf("valid_issuers = %v, want both entries", got)
+	}
+	if got := cfg.ValidAudiences; len(got) != 1 || got[0] != "my-service" {
+		t.Errorf("valid_audiences = %v, want [my-service]", got)
 	}
 	if got, want := cfg.AccessExpire, 15*time.Minute; got != want {
 		t.Errorf("access_expire = %s, want %s", got, want)

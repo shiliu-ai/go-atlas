@@ -33,8 +33,18 @@ auth:
   # `openssl rand -base64 48` and load it from the environment
   # (APP_AUTH_SECRET) rather than committing it.
   secret: "replace-me-with-32-plus-bytes-of-random-secret"
+  # iss/aud are stamped on the tokens this service signs.
   issuer: "example-service"
-  audience: ["example-service"]   # tokens are only accepted by this service
+  audience: ["example-service"]
+  # valid_issuers/valid_audiences are what it demands of the tokens it
+  # verifies. This service signs and verifies its own, so both repeat its
+  # own name; a service that only verifies another's would leave issuer
+  # and audience empty and name that service here instead. They are kept
+  # apart because one field doing both jobs reads as "the name of this
+  # service" on a verify-only deployment, which is the wrong answer and a
+  # silent one. Leave the valid_* lists out to accept any issuer/audience.
+  valid_issuers: ["example-service"]
+  valid_audiences: ["example-service"]
   access_expire: 15m              # short: an access token cannot be recalled early
   refresh_expire: 168h            # sliding window, renewed on each rotation
   refresh_absolute_expire: 720h   # hard cap on one login, however often it rotates

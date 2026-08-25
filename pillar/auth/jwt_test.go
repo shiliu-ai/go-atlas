@@ -20,8 +20,13 @@ const (
 func newTestJWT(t *testing.T, mutate ...func(*Config)) *JWT {
 	t.Helper()
 	cfg := Config{
-		Secret:        testSecret,
+		Secret: testSecret,
+		// Signs and verifies its own tokens, so it both stamps "test" and
+		// accepts it. The two are separate fields on purpose — see
+		// identity.go — and a service that only verifies would set the
+		// second alone.
 		Issuer:        "test",
+		ValidIssuers:  []string{"test"},
 		AccessExpire:  time.Hour,
 		RefreshExpire: 24 * time.Hour,
 	}
@@ -293,8 +298,14 @@ func TestTokenTypeSeparation(t *testing.T) {
 // TestAudienceIsolation covers services that share signing material: a
 // token minted for one audience must not be accepted by the other.
 func TestAudienceIsolation(t *testing.T) {
-	svcA := newTestJWT(t, func(c *Config) { c.Audience = []string{"svc-a"} })
-	svcB := newTestJWT(t, func(c *Config) { c.Audience = []string{"svc-b"} })
+	svcA := newTestJWT(t, func(c *Config) {
+		c.Audience = []string{"svc-a"}
+		c.ValidAudiences = []string{"svc-a"}
+	})
+	svcB := newTestJWT(t, func(c *Config) {
+		c.Audience = []string{"svc-b"}
+		c.ValidAudiences = []string{"svc-b"}
+	})
 
 	token, err := svcA.GenerateAccess("u1", nil)
 	if err != nil {

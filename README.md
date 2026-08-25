@@ -144,8 +144,10 @@ i18n:
 
 auth:
   secret: "change-me-openssl-rand-base64-48"  # HS256 shared secret, minimum 32 bytes
-  issuer: "my-service"
-  audience: ["my-service"]  # tokens are only accepted by these audiences
+  issuer: "my-service"            # stamped on tokens this service signs
+  audience: ["my-service"]        # ditto
+  valid_issuers: ["my-service"]   # accepted on tokens this service verifies
+  valid_audiences: ["my-service"] # ditto
   access_expire: 15m
   refresh_expire: 168h      # sliding, renewed on each rotation
   refresh_absolute_expire: 720h  # hard cap on one login; -1 disables
@@ -375,6 +377,35 @@ second one: `auth.Pillar(auth.WithRedisClient(rdb))`. Any other backing
 store — a database table, a fake in tests — goes in through
 `auth.WithStore`.
 
+**Who signed it, who it is for.** `iss` and `aud` each mean two different
+things depending on which side of the token you are on, so each gets two
+fields. `issuer` and `audience` are stamped on the tokens this service
+signs. `valid_issuers` and `valid_audiences` are what it requires of the
+tokens it verifies. Neither falls back to the other.
+
+```yaml
+# The service that mints tokens, and also verifies its own:
+auth:
+  issuer: "go-account"
+  valid_issuers: ["go-account"]
+
+# A service that only verifies go-account's tokens:
+auth:
+  valid_issuers: ["go-account"]   # issuer stays empty: it signs nothing
+```
+
+`valid_issuers` is a list so an issuer can be renamed without an outage —
+accept both names, cut over, drop the old one. A token whose `iss` is
+absent or unlisted is rejected; leave the list empty to accept any issuer.
+`valid_audiences` works the same way and matters most when several
+services share signing material: without it a token minted for one is
+valid at all of them.
+
+Setting `issuer` without `valid_issuers` is a startup error rather than a
+guess, and likewise for `audience`. The two readings of a single field
+differ by whether the service accepts anything at all, and the wrong one
+is silent until deploy day.
+
 **Signing keys.** `HS256` is a shared secret: every service that can verify
 a token can also mint one. Once tokens cross a service boundary, sign with
 an asymmetric method and give the verifiers only the public half:
@@ -425,7 +456,9 @@ the forced re-login is the whole point.
 > error. `access_expire` now defaults to 15m rather than 2h.
 > `jwt.Parse(refreshToken)` followed by `GeneratePair` is replaced by
 > `jwt.Refresh`. Undersized RSA keys and mismatched ECDSA curves are
-> startup errors too.
+> startup errors too. `issuer` and `audience` no longer decide what a
+> service accepts — add `valid_issuers` / `valid_audiences` to say that,
+> or the service will not start.
 >
 > Upgrading one service at a time? Upgrade the **issuer first**. Tokens
 > minted here validate on services still running an older version — the
