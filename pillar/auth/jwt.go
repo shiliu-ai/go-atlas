@@ -1,12 +1,26 @@
 package auth
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 
 	aerrors "github.com/shiliu-ai/go-atlas/aether/errors"
+	"github.com/shiliu-ai/go-atlas/aether/log"
+)
+
+// Token type values carried in the "typ" claim. Access and refresh tokens
+// are otherwise structurally identical, so without this claim a refresh
+// token — which lives orders of magnitude longer — would be accepted by
+// the auth middleware as a bearer credential. Parsing is always
+// type-scoped: ParseAccess rejects refresh tokens and vice versa.
+const (
+	TokenTypeAccess  = "access"
+	TokenTypeRefresh = "refresh"
 )
 
 // Package-level sentinel errors. All map to HTTP 401 via aether/response.
@@ -15,120 +29,365 @@ import (
 // sentinels (jwt.ErrTokenExpired etc.) — they are preserved in the cause
 // chain.
 var (
-	ErrTokenMissing = aerrors.New(aerrors.CodeUnauthorized, "missing authorization token")
-	ErrTokenInvalid = aerrors.New(aerrors.CodeUnauthorized, "invalid or expired token")
+	ErrTokenMissing   = aerrors.New(aerrors.CodeUnauthorized, "missing authorization token")
+	ErrTokenInvalid   = aerrors.New(aerrors.CodeUnauthorized, "invalid or expired token")
+	ErrTokenWrongType = aerrors.New(aerrors.CodeUnauthorized, "token is not valid for this operation")
+	// ErrNoSigningKey means this instance holds only verification material.
+	// A service configured with a public key alone validates tokens minted
+	// elsewhere and cannot issue its own — which is the point of using an
+	// asymmetric algorithm in the first place.
+	ErrNoSigningKey = aerrors.New(aerrors.CodeInternal, "auth: no private key configured, this instance can only verify tokens")
 )
 
 // Config holds JWT configuration.
 type Config struct {
-	Secret        string        `mapstructure:"secret"`
-	Issuer        string        `mapstructure:"issuer"`
-	AccessExpire  time.Duration `mapstructure:"access_expire"`
+	// Issuer is stamped as the "iss" claim and, when set, required to
+	// match on every token parsed by this service.
+	Issuer string `mapstructure:"issuer"`
+	// Audience is stamped as the "aud" claim and, when set, a token must
+	// carry at least one of these values to be accepted. Set it whenever
+	// more than one service shares signing material, otherwise a token
+	// minted for one service is valid at every other one.
+	Audience []string `mapstructure:"audience"`
+
+	// AccessExpire is the access token lifetime. Defaults to 15m. Access
+	// tokens are the credential presented on every request; keep the
+	// window short, because without a Store there is no way to retract one.
+	AccessExpire time.Duration `mapstructure:"access_expire"`
+	// RefreshExpire is the refresh token lifetime, refreshed on each
+	// rotation. Defaults to 168h (7 days).
 	RefreshExpire time.Duration `mapstructure:"refresh_expire"`
-	SigningMethod string        `mapstructure:"signing_method"` // HS256 (default), HS384, HS512
-	HeaderName    string        `mapstructure:"header_name"`    // custom header name, e.g. "X-Authorization-Token"; defaults to "Authorization" with Bearer prefix
+	// RefreshAbsoluteExpire caps the total lifetime of one login session
+	// regardless of how often its refresh token is rotated, so a session
+	// cannot slide forward forever. Defaults to 720h (30 days); set to a
+	// negative value to disable the cap.
+	RefreshAbsoluteExpire time.Duration `mapstructure:"refresh_absolute_expire"`
+	// Leeway absorbs clock drift between the signing and verifying hosts
+	// when validating exp/nbf/iat. Defaults to 30s.
+	Leeway time.Duration `mapstructure:"leeway"`
+
+	// SigningMethod is the JWA algorithm: HS256 (default), HS384, HS512,
+	// RS256/384/512, PS256/384/512, ES256/384/512 or EdDSA. Prefer an
+	// asymmetric method when tokens cross a service boundary — with HS*
+	// every service that verifies a token also holds the key to mint one.
+	SigningMethod string `mapstructure:"signing_method"`
+	// Secret is the shared secret for the HS* methods. Must be at least
+	// 32 bytes.
+	Secret string `mapstructure:"secret"`
+	// PrivateKey is the PEM-encoded signing key for asymmetric methods,
+	// inline or as a file path.
+	PrivateKey string `mapstructure:"private_key"`
+	// PublicKey is the PEM-encoded verification key for asymmetric
+	// methods. Optional when PrivateKey is set. A service that only
+	// verifies tokens configures this alone and cannot mint tokens.
+	PublicKey string `mapstructure:"public_key"`
+	// KeyID is the "kid" header stamped on issued tokens.
+	KeyID string `mapstructure:"key_id"`
+	// Keys lists additional verification-only keys, each identified by its
+	// id. Rotating without logging everyone out means: move the current
+	// key into this list, install the new key as the active one, and drop
+	// the old entry once RefreshExpire has elapsed.
+	//
+	// That draining period is for a scheduled rotation. A key that is
+	// being replaced because it leaked must not be listed here at all —
+	// anything that can verify with it can also forge with it, so the old
+	// key goes immediately and the resulting re-login is the point.
+	Keys []KeyConfig `mapstructure:"keys"`
+
+	// Store configures the built-in refresh-token store. Leave the driver
+	// empty and the Pillar runs stateless: no rotation, no replay
+	// detection, no revocation. WithStore and WithRedisClient override it.
+	Store StoreConfig `mapstructure:"store"`
+
+	// HeaderName reads the token from a custom header, e.g.
+	// "X-Authorization-Token". Defaults to "Authorization". An optional
+	// "Bearer " prefix is stripped either way.
+	HeaderName string `mapstructure:"header_name"`
+	// DisableRevocationCheck skips the per-request Store lookup that the
+	// auth middleware uses to honour logout and "sign out everywhere".
+	// Defaults to false. Turning it on trades those guarantees for one
+	// fewer round trip per request: a revoked session then stays usable
+	// until its access token expires.
+	DisableRevocationCheck bool `mapstructure:"disable_revocation_check"`
+	// RevocationFailOpen lets requests through when the Store cannot be
+	// reached to check revocation. Defaults to false: a Store outage
+	// rejects requests rather than silently honouring revoked tokens.
+	RevocationFailOpen bool `mapstructure:"revocation_fail_open"`
 }
 
 // Claims extends jwt.RegisteredClaims with a custom UserID and optional metadata.
+//
+// Metadata is serialized into the token payload, which is base64-encoded
+// and signed — not encrypted. Anyone holding the token can read it. Keep
+// it to non-sensitive routing data (role, tenant) and keep it small; the
+// token travels in a request header on every call.
 type Claims struct {
-	UserID   string         `json:"uid"`
-	Metadata map[string]any `json:"meta,omitempty"`
+	UserID string `json:"uid"`
+	// TokenType is "access" or "refresh".
+	TokenType string `json:"typ"`
+	// SessionID identifies the login this token belongs to — the refresh
+	// token family id, carried on the access token too so a revoked
+	// session can be recognized on an ordinary request. Empty on tokens
+	// minted by GenerateAccess, which have no session.
+	SessionID string         `json:"sid,omitempty"`
+	Metadata  map[string]any `json:"meta,omitempty"`
 	jwt.RegisteredClaims
 }
 
-// JWT provides token signing and parsing.
+// JWT provides token signing, parsing and refresh-token lifecycle.
 type JWT struct {
-	cfg    Config
-	method jwt.SigningMethod
+	cfg         Config
+	keys        *keyring
+	store       Store
+	redisClient *redis.Client
+	ownedClient *redis.Client
+	loader      ClaimsLoader
+	logger      log.Logger
 }
 
 // TokenPair holds an access token and a refresh token.
 type TokenPair struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
-	ExpiresAt    int64  `json:"expires_at"`
+	// ExpiresAt is the access token expiry, in Unix seconds.
+	ExpiresAt int64 `json:"expires_at"`
+	// RefreshExpiresAt is the refresh token expiry, in Unix seconds.
+	RefreshExpiresAt int64 `json:"refresh_expires_at"`
 }
 
-// GeneratePair creates both an access token and a refresh token.
-func (j *JWT) GeneratePair(userID string, metadata map[string]any) (*TokenPair, error) {
-	now := time.Now()
-
-	accessToken, err := j.generateToken(userID, metadata, now, j.cfg.AccessExpire)
-	if err != nil {
-		return nil, fmt.Errorf("auth: generate access token: %w", err)
-	}
-
-	refreshToken, err := j.generateToken(userID, metadata, now, j.cfg.RefreshExpire)
-	if err != nil {
-		return nil, fmt.Errorf("auth: generate refresh token: %w", err)
-	}
-
-	return &TokenPair{
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-		ExpiresAt:    now.Add(j.cfg.AccessExpire).Unix(),
-	}, nil
-}
-
-// GenerateAccess creates a single access token.
-func (j *JWT) GenerateAccess(userID string, metadata map[string]any) (string, error) {
-	return j.generateToken(userID, metadata, time.Now(), j.cfg.AccessExpire)
-}
-
-// Parse validates the token string and returns the claims. All validation
-// failures (expired, bad signature, malformed, missing exp, wrong claim
-// shape) are returned as aerrors.CodeUnauthorized so aether/response maps
-// them to HTTP 401. The underlying jwt/v5 sentinel is preserved via
-// errors.Is — e.g. errors.Is(err, jwt.ErrTokenExpired) still works.
+// GeneratePair starts a new session: it creates an access token and the
+// first refresh token of a new token family, recording the refresh token
+// with the Store when one is configured.
 //
-// WithExpirationRequired enforces that the exp claim is present. This
-// is load-bearing: it rejects any token that predates the standard
-// claim shape (e.g. legacy {"uid","expire"} tokens from before v0.4.0),
-// forcing those clients to re-authenticate and obtain a current token.
+// Every rotation of that refresh token stays in the same family, which is
+// what lets a replayed token take the whole session down — see Refresh.
+func (j *JWT) GeneratePair(ctx context.Context, userID string, metadata map[string]any) (*TokenPair, error) {
+	now := time.Now()
+	return j.issuePair(ctx, userID, metadata, uuid.NewString(), now, now)
+}
+
+// GenerateAccess creates a single access token. It records no server-side
+// state, so the resulting token cannot be revoked before it expires — use
+// it for short-lived machine-to-machine credentials, not for user sessions.
+func (j *JWT) GenerateAccess(userID string, metadata map[string]any) (string, error) {
+	now := time.Now()
+	return j.signToken(userID, metadata, TokenTypeAccess, "", uuid.NewString(), now, now.Add(j.cfg.AccessExpire))
+}
+
+// ParseAccess validates an access token. Refresh tokens are rejected.
+func (j *JWT) ParseAccess(tokenStr string) (*Claims, error) {
+	return j.parse(tokenStr, TokenTypeAccess)
+}
+
+// ParseRefresh validates a refresh token. Access tokens are rejected.
+//
+// A valid signature is not enough to accept a refresh token: it may have
+// been rotated away or revoked. Use Refresh, which additionally consults
+// the Store.
+func (j *JWT) ParseRefresh(tokenStr string) (*Claims, error) {
+	return j.parse(tokenStr, TokenTypeRefresh)
+}
+
+// Parse validates a token of either type and returns its claims. Callers
+// must inspect Claims.TokenType themselves; prefer ParseAccess or
+// ParseRefresh, which do it for you.
+//
+// All validation failures (expired, bad signature, malformed, wrong
+// issuer or audience, missing exp, wrong claim shape) are returned as
+// aerrors.CodeUnauthorized so aether/response maps them to HTTP 401. The
+// underlying jwt/v5 sentinel is preserved via errors.Is — e.g.
+// errors.Is(err, jwt.ErrTokenExpired) still works — while the message
+// returned to the client stays generic so validation details do not leak.
 func (j *JWT) Parse(tokenStr string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
-		if t.Method.Alg() != j.method.Alg() {
-			return nil, jwt.ErrTokenSignatureInvalid
-		}
-		return []byte(j.cfg.Secret), nil
-	}, jwt.WithExpirationRequired())
+	return j.parse(tokenStr, "")
+}
+
+// parse verifies the signature and every registered claim, then enforces
+// the token type. want == "" accepts either type.
+//
+// WithValidMethods pins verification to the configured algorithms, which
+// is what stops an attacker re-signing a token with "none" or, on an
+// RS256 deployment, with HS256 keyed by the freely available public key.
+// WithExpirationRequired enforces that the exp claim is present; it also
+// rejects any token that predates the standard claim shape (e.g. legacy
+// {"uid","expire"} tokens from before v0.4.0). The typ check below is the
+// same story for tokens issued before typ existed: they carry no type, so
+// they are rejected and those clients re-authenticate.
+func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods(j.keys.algs),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(j.cfg.Leeway),
+	}
+	if j.cfg.Issuer != "" {
+		opts = append(opts, jwt.WithIssuer(j.cfg.Issuer))
+	}
+	if len(j.cfg.Audience) > 0 {
+		opts = append(opts, jwt.WithAudience(j.cfg.Audience...))
+	}
+
+	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, j.keys.keyfunc, opts...)
 	if err != nil {
-		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, err.Error(), err)
+		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrTokenInvalid.Message(), err)
 	}
 	claims, ok := token.Claims.(*Claims)
 	if !ok || !token.Valid {
 		return nil, ErrTokenInvalid
 	}
+	if claims.UserID == "" {
+		return nil, ErrTokenInvalid
+	}
+	switch claims.TokenType {
+	case TokenTypeAccess, TokenTypeRefresh:
+	default:
+		return nil, ErrTokenInvalid
+	}
+	if want != "" && claims.TokenType != want {
+		return nil, ErrTokenWrongType
+	}
 	return claims, nil
 }
 
-func (j *JWT) generateToken(userID string, metadata map[string]any, now time.Time, expire time.Duration) (string, error) {
+// issuePair mints an access/refresh pair for one token family. familyStart
+// is when the family's first token was issued, and bounds the refresh
+// token's expiry via RefreshAbsoluteExpire no matter how many rotations
+// have happened since.
+func (j *JWT) issuePair(
+	ctx context.Context,
+	userID string,
+	metadata map[string]any,
+	familyID string,
+	familyStart, now time.Time,
+) (*TokenPair, error) {
+	accessExpiry := now.Add(j.cfg.AccessExpire)
+	accessToken, err := j.signToken(userID, metadata, TokenTypeAccess, familyID, uuid.NewString(), now, accessExpiry)
+	if err != nil {
+		return nil, fmt.Errorf("auth: generate access token: %w", err)
+	}
+
+	refreshExpiry := now.Add(j.cfg.RefreshExpire)
+	if limit := j.cfg.RefreshAbsoluteExpire; limit > 0 {
+		if hard := familyStart.Add(limit); hard.Before(refreshExpiry) {
+			refreshExpiry = hard
+		}
+	}
+	if !refreshExpiry.After(now) {
+		// The family has outlived RefreshAbsoluteExpire. Rotation stops
+		// here and the user re-authenticates.
+		return nil, ErrSessionExpired
+	}
+
+	refreshJTI := uuid.NewString()
+	refreshToken, err := j.signToken(userID, metadata, TokenTypeRefresh, familyID, refreshJTI, now, refreshExpiry)
+	if err != nil {
+		return nil, fmt.Errorf("auth: generate refresh token: %w", err)
+	}
+
+	if j.store != nil {
+		rec := RefreshRecord{
+			JTI:            refreshJTI,
+			FamilyID:       familyID,
+			UserID:         userID,
+			IssuedAt:       now,
+			ExpiresAt:      refreshExpiry,
+			FamilyIssuedAt: familyStart,
+		}
+		if err := j.store.SaveRefresh(ctx, rec); err != nil {
+			return nil, fmt.Errorf("auth: save refresh token: %w", err)
+		}
+	}
+
+	return &TokenPair{
+		AccessToken:      accessToken,
+		RefreshToken:     refreshToken,
+		ExpiresAt:        accessExpiry.Unix(),
+		RefreshExpiresAt: refreshExpiry.Unix(),
+	}, nil
+}
+
+// signToken mints one token.
+//
+// No "nbf" claim is stamped, deliberately. A token that is valid the
+// moment it is issued has nothing to say with nbf that iat and exp do not
+// already say, and nbf is compared against the *verifier's* clock: a
+// verifier running even slightly behind the issuer reads "not valid yet"
+// and rejects a perfectly good token. This package absorbs that with
+// Leeway, but a token may well be validated by something that does not —
+// an older service during a staged rollout, or another stack entirely —
+// and the resulting failure is intermittent and clock-dependent, which is
+// the worst kind to diagnose. Tokens that arrive carrying an nbf are
+// still validated against it; this is only about what we mint.
+func (j *JWT) signToken(
+	userID string,
+	metadata map[string]any,
+	tokenType, sessionID, jti string,
+	now, expiry time.Time,
+) (string, error) {
 	claims := Claims{
-		UserID:   userID,
-		Metadata: metadata,
+		UserID:    userID,
+		TokenType: tokenType,
+		SessionID: sessionID,
+		Metadata:  metadata,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
 			Issuer:    j.cfg.Issuer,
+			Audience:  j.cfg.Audience,
+			Subject:   userID,
 			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(expire)),
+			ExpiresAt: jwt.NewNumericDate(expiry),
 		},
 	}
 
-	token := jwt.NewWithClaims(j.method, claims)
-	return token.SignedString([]byte(j.cfg.Secret))
+	if j.keys.active.sign == nil {
+		return "", ErrNoSigningKey
+	}
+
+	token := jwt.NewWithClaims(j.keys.active.method, claims)
+	if kid := j.keys.active.kid; kid != "" {
+		token.Header["kid"] = kid
+	}
+	return token.SignedString(j.keys.active.sign)
 }
 
-func initJWT(cfg Config) *JWT {
+// newJWT applies defaults and resolves key material. It fails rather than
+// falling back to a weak default: an unusable secret or an unknown
+// algorithm is a startup error, not a runtime surprise.
+func newJWT(cfg Config) (*JWT, error) {
 	if cfg.AccessExpire == 0 {
-		cfg.AccessExpire = 2 * time.Hour
+		cfg.AccessExpire = 15 * time.Minute
 	}
 	if cfg.RefreshExpire == 0 {
 		cfg.RefreshExpire = 7 * 24 * time.Hour
 	}
-
-	method := jwt.GetSigningMethod(cfg.SigningMethod)
-	if method == nil {
-		method = jwt.SigningMethodHS256
+	if cfg.RefreshAbsoluteExpire == 0 {
+		cfg.RefreshAbsoluteExpire = 30 * 24 * time.Hour
+	} else if cfg.RefreshAbsoluteExpire < 0 {
+		cfg.RefreshAbsoluteExpire = 0 // explicitly uncapped
+	}
+	if cfg.Leeway == 0 {
+		cfg.Leeway = 30 * time.Second
+	}
+	// A negative lifetime mints tokens that are already expired, and a
+	// negative leeway tightens validation instead of loosening it — both
+	// reject every token the service issues, and both are far easier to
+	// diagnose here than as a blanket 401 in production.
+	if cfg.AccessExpire < 0 {
+		return nil, fmt.Errorf("auth: access_expire must be positive, got %s", cfg.AccessExpire)
+	}
+	if cfg.RefreshExpire < 0 {
+		return nil, fmt.Errorf("auth: refresh_expire must be positive, got %s", cfg.RefreshExpire)
+	}
+	if cfg.Leeway < 0 {
+		return nil, fmt.Errorf("auth: leeway must not be negative, got %s", cfg.Leeway)
+	}
+	if cfg.AccessExpire > cfg.RefreshExpire {
+		return nil, fmt.Errorf("auth: access_expire (%s) must not exceed refresh_expire (%s)",
+			cfg.AccessExpire, cfg.RefreshExpire)
 	}
 
-	return &JWT{cfg: cfg, method: method}
+	keys, err := buildKeyring(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &JWT{cfg: cfg, keys: keys}, nil
 }

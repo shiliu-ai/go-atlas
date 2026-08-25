@@ -39,8 +39,13 @@ func main() {
 	// Aether (errors, response, log) and Artifact (id, crypto) need no registration.
 	a := atlas.New("example-service",
 		atlas.WithConfigPaths(".", "./example"),
-		telemetry.Pillar(),     // unified OTel: tracing + metrics + /metrics
-		auth.Pillar(),          // JWT authentication
+		telemetry.Pillar(), // unified OTel: tracing + metrics + /metrics
+		// JWT authentication. Refresh-token rotation, replay detection and
+		// revocation come from the store configured under auth.store — see
+		// config.yaml, where this example uses the in-process driver to stay
+		// dependency-free. Anything running more than one instance needs the
+		// redis driver so the state is shared.
+		auth.Pillar(),
 		httpclient.Pillar(),    // production-ready HTTP client
 		serviceclient.Pillar(), // typed inter-service RPC
 	)
@@ -83,7 +88,7 @@ func main() {
 			// In real app: crypto.CheckPassword(user.HashedPassword, req.Password)
 			_ = crypto.CheckPassword
 			// Pillar: auth generates JWT tokens.
-			pair, err := jwt.GeneratePair(req.Username, nil)
+			pair, err := jwt.GeneratePair(c.Request.Context(), req.Username, nil)
 			if err != nil {
 				// Aether: errors provides structured error codes.
 				response.Fail(c, errors.CodeInternal, "token generation failed")
@@ -92,7 +97,9 @@ func main() {
 			response.OK(c, pair)
 		})
 
-		// Refresh token.
+		// Refresh: rotates the token pair. The presented refresh token is
+		// spent here — replaying it revokes the whole session, so clients
+		// must store the new pair and never retry with the old one.
 		type RefreshReq struct {
 			RefreshToken string `json:"refresh_token" binding:"required"`
 		}
@@ -101,17 +108,26 @@ func main() {
 			if !validate.BindJSON(c, &req) {
 				return
 			}
-			claims, err := jwt.Parse(req.RefreshToken)
-			if err != nil {
-				response.AbortErr(c, err)
-				return
-			}
-			pair, err := jwt.GeneratePair(claims.UserID, claims.Metadata)
+			pair, err := jwt.Refresh(c.Request.Context(), req.RefreshToken)
 			if err != nil {
 				response.AbortErr(c, err)
 				return
 			}
 			response.OK(c, pair)
+		})
+
+		// Logout: ends the session the refresh token belongs to. Access
+		// tokens already issued for it stop working on their next request.
+		v1.POST("/logout", func(c *gin.Context) {
+			var req RefreshReq
+			if !validate.BindJSON(c, &req) {
+				return
+			}
+			if err := jwt.Logout(c.Request.Context(), req.RefreshToken); err != nil {
+				response.AbortErr(c, err)
+				return
+			}
+			response.OK(c, gin.H{"status": "logged_out"})
 		})
 
 		// --- Protected routes (Pillar: auth middleware) ---

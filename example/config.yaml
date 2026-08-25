@@ -29,10 +29,34 @@ i18n:
   default: "en"             # default language tag, e.g. "en", "zh-Hans"
 
 auth:
-  secret: "my-secret-key"
+  # HS256 secret. Must be at least 32 bytes — generate one with
+  # `openssl rand -base64 48` and load it from the environment
+  # (APP_AUTH_SECRET) rather than committing it.
+  secret: "replace-me-with-32-plus-bytes-of-random-secret"
   issuer: "example-service"
-  access_expire: 2h
-  refresh_expire: 168h
+  audience: ["example-service"]   # tokens are only accepted by this service
+  access_expire: 15m              # short: an access token cannot be recalled early
+  refresh_expire: 168h            # sliding window, renewed on each rotation
+  refresh_absolute_expire: 720h   # hard cap on one login, however often it rotates
+  store:
+    # Enables rotation, replay detection and revocation. "memory" keeps this
+    # example dependency-free but is per-process: use "redis" for anything
+    # running more than one instance.
+    driver: "memory"             # redis | memory | none (default)
+    # addr: "127.0.0.1:6379"
+    # password: ""
+    # db: 0
+    # key_prefix: "atlas:auth:"
+  # leeway: 30s                   # tolerated clock drift between hosts
+  # signing_method: "HS256"       # RS256/ES256/EdDSA when tokens cross services
+  # private_key: "/etc/atlas/jwt-key.pem"   # PEM path or inline, asymmetric only
+  # public_key: "/etc/atlas/jwt-pub.pem"
+  # key_id: "v2"                  # "kid" header, required once keys: is used
+  # keys:                         # verification-only keys, for rotation
+  #   - id: "v1"
+  #     secret: "the-previous-secret-at-least-32-bytes-long"
+  # disable_revocation_check: false  # true drops the per-request store lookup
+  # revocation_fail_open: false      # true allows requests when the store is down
 
 databases:
   default:
