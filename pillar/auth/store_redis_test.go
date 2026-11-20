@@ -85,6 +85,9 @@ func TestRedisStore_ConsumeRefresh(t *testing.T) {
 	if replayed.FamilyID != "fam-1" {
 		t.Fatalf("replayed record lost its family id: %+v", replayed)
 	}
+	if replayed.UsedAt.IsZero() || time.Since(replayed.UsedAt) > time.Minute {
+		t.Fatalf("replayed record UsedAt = %v, want the first consume time", replayed.UsedAt)
+	}
 
 	if _, err := store.ConsumeRefresh(ctx, "never-issued"); !isSentinel(err, ErrRefreshUnknown) {
 		t.Fatalf("consume of an unissued jti = %v, want ErrRefreshUnknown", err)

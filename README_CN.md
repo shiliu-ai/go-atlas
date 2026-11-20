@@ -152,6 +152,7 @@ auth:
   refresh_expire: 168h      # 滑动窗口，每次轮换重新计算
   refresh_absolute_expire: 720h  # 单次登录的绝对上限；填 -1 表示不限
   leeway: 30s               # 允许的时钟偏移
+  refresh_reuse_grace: 30s  # 已用掉的 refresh token 在此窗口内再次出现时发新票而不吊销会话（多标签页/重试），0 = 严格
   # signing_method: "HS256" # 令牌跨服务传递时改用 RS256/ES256/EdDSA
   # private_key: "/etc/atlas/jwt-key.pem"
   # public_key: "/etc/atlas/jwt-pub.pem"

@@ -32,6 +32,11 @@ type ClaimsLoader func(ctx context.Context, userID string) (map[string]any, erro
 // A Store is required — without one there is nowhere to record that a
 // token was spent, so there is no rotation and no replay detection.
 //
+// With RefreshReuseGrace set, a token presented again within that window of
+// its first spend is answered with another fresh pair of the same family
+// instead — see that field for why. Past the window the strict rule above
+// applies unchanged.
+//
 // The client contract that follows is strict, and worth handing to whoever
 // writes the client: persist the returned pair before acting on it, and
 // treat any refresh failure as "re-authenticate", never as "retry with the
@@ -81,8 +86,20 @@ func (j *JWT) Refresh(ctx context.Context, refreshToken string) (*TokenPair, err
 	rec, err := j.store.ConsumeRefresh(ctx, claims.ID)
 	switch {
 	case isSentinel(err, ErrRefreshReused):
-		j.revokeFamilyOnReuse(ctx, rec)
-		return nil, ErrRefreshReused
+		if !j.withinReuseGrace(rec, time.Now()) {
+			j.revokeFamilyOnReuse(ctx, rec)
+			return nil, ErrRefreshReused
+		}
+		// The same client racing itself. Fall through and mint another
+		// pair: every check below still runs, so a session revoked in the
+		// meantime is refused all the same.
+		if j.logger != nil {
+			j.logger.Info(ctx, "refresh token reused within grace; issuing a new pair",
+				log.F("user_id", rec.UserID),
+				log.F("session_id", rec.FamilyID),
+				log.F("jti", rec.JTI),
+				log.F("since_first_use_ms", time.Since(rec.UsedAt).Milliseconds()))
+		}
 	case isSentinel(err, ErrRefreshUnknown):
 		return nil, ErrRefreshUnknown
 	case err != nil:
@@ -198,6 +215,18 @@ func (j *JWT) revoked(ctx context.Context, sessionID, userID string, issuedAt ti
 		return false, err
 	}
 	return revokedByCutoff(issuedAt, cutoff), nil
+}
+
+// withinReuseGrace reports whether a reused token's first spend is recent
+// enough to treat the reuse as the client racing itself. A record without
+// UsedAt cannot be placed in time and gets no grace.
+func (j *JWT) withinReuseGrace(rec RefreshRecord, now time.Time) bool {
+	grace := j.cfg.RefreshReuseGrace
+	if grace <= 0 || rec.UsedAt.IsZero() {
+		return false
+	}
+	since := now.Sub(rec.UsedAt)
+	return since >= 0 && since <= grace
 }
 
 // revokeFamilyOnReuse tears down a session whose refresh token was

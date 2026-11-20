@@ -152,6 +152,7 @@ auth:
   refresh_expire: 168h      # sliding, renewed on each rotation
   refresh_absolute_expire: 720h  # hard cap on one login; -1 disables
   leeway: 30s               # tolerated clock drift
+  refresh_reuse_grace: 30s  # reuse of a spent refresh token within this window gets a new pair instead of revoking (0 = strict)
   # signing_method: "HS256" # RS256/ES256/EdDSA when tokens cross services
   # private_key: "/etc/atlas/jwt-key.pem"
   # public_key: "/etc/atlas/jwt-pub.pem"

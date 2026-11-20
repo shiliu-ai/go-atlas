@@ -65,6 +65,7 @@ auth:
     # db: 0
     # key_prefix: "atlas:auth:"
   # leeway: 30s                   # tolerated clock drift between hosts
+  # refresh_reuse_grace: 30s      # re-presenting a spent refresh token within this window (two tabs, a retry) gets a new pair instead of revoking the session
   # signing_method: "HS256"       # RS256/ES256/EdDSA when tokens cross services
   # private_key: "/etc/atlas/jwt-key.pem"   # PEM path or inline, asymmetric only
   # public_key: "/etc/atlas/jwt-pub.pem"

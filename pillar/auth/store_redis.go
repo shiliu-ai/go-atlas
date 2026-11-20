@@ -41,20 +41,32 @@ const defaultKeyPrefix = "atlas:auth:"
 // ARGV[1] is the "used" flag byte, passed in rather than written into the
 // script so it and the Go constant below cannot drift apart.
 //
-// Returns {status, payload} where status is 0 unknown, 1 consumed, 2 reused.
+// KEYS[2] records when the token was first consumed (unix milliseconds in
+// ARGV[2]) with the same TTL, so a reuse can report how long ago the first
+// spend happened — RefreshReuseGrace needs it. It is a separate key so
+// tombstones written before it existed still decode; they report no time
+// and therefore get no grace.
+//
+// Returns {status, payload, usedAtMillis} where status is 0 unknown,
+// 1 consumed, 2 reused; usedAtMillis is set only for 2.
 const consumeScript = `
 local v = redis.call('GET', KEYS[1])
-if not v then return {0, ''} end
+if not v then return {0, '', ''} end
 local flag = string.sub(v, 1, 1)
 local body = string.sub(v, 2)
-if flag == ARGV[1] then return {2, body} end
+if flag == ARGV[1] then
+  local used = redis.call('GET', KEYS[2])
+  return {2, body, used or ''}
+end
 local ttl = redis.call('PTTL', KEYS[1])
 if ttl and ttl > 0 then
   redis.call('SET', KEYS[1], ARGV[1] .. body, 'PX', ttl)
+  redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
 else
   redis.call('SET', KEYS[1], ARGV[1] .. body)
+  redis.call('SET', KEYS[2], ARGV[2])
 end
-return {1, body}
+return {1, body, ''}
 `
 
 // revokeUserScript advances a user's revocation cutoff, never rewinding it.
@@ -120,6 +132,7 @@ func NewRedisStore(client *redis.Client, opts ...RedisStoreOption) *RedisStore {
 var _ Store = (*RedisStore)(nil)
 
 func (s *RedisStore) refreshKey(jti string) string { return s.prefix + "rt:" + jti }
+func (s *RedisStore) usedKey(jti string) string    { return s.prefix + "rtu:" + jti }
 func (s *RedisStore) familyKey(id string) string   { return s.prefix + "fam:" + id }
 func (s *RedisStore) userKey(userID string) string { return s.prefix + "usr:" + userID }
 
@@ -139,13 +152,15 @@ func (s *RedisStore) SaveRefresh(ctx context.Context, rec RefreshRecord) error {
 }
 
 func (s *RedisStore) ConsumeRefresh(ctx context.Context, jti string) (RefreshRecord, error) {
-	res, err := s.consume.Run(ctx, s.client, []string{s.refreshKey(jti)}, flagUsed).Result()
+	res, err := s.consume.Run(ctx, s.client,
+		[]string{s.refreshKey(jti), s.usedKey(jti)},
+		flagUsed, strconv.FormatInt(time.Now().UnixMilli(), 10)).Result()
 	if err != nil {
 		return RefreshRecord{}, fmt.Errorf("auth: consume refresh record: %w", err)
 	}
 
 	parts, ok := res.([]any)
-	if !ok || len(parts) != 2 {
+	if !ok || len(parts) < 2 {
 		return RefreshRecord{}, fmt.Errorf("auth: unexpected consume result %T", res)
 	}
 	status, ok := parts[0].(int64)
@@ -168,6 +183,13 @@ func (s *RedisStore) ConsumeRefresh(ctx context.Context, jti string) (RefreshRec
 		return RefreshRecord{}, fmt.Errorf("auth: decode refresh record: %w", err)
 	}
 	if status == 2 {
+		if len(parts) > 2 {
+			if raw, _ := parts[2].(string); raw != "" {
+				if ms, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+					rec.UsedAt = time.UnixMilli(ms)
+				}
+			}
+		}
 		return rec, ErrRefreshReused
 	}
 	return rec, nil

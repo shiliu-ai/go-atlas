@@ -443,3 +443,108 @@ func mustParseRefresh(t *testing.T, j *JWT, token string) *Claims {
 	}
 	return claims
 }
+
+// TestRefreshReuseGrace covers the window for clients racing themselves:
+// a spent token presented again shortly after its first use gets another
+// pair of the same session, while the same reuse past the window — or with
+// the grace off — still revokes the family.
+func TestRefreshReuseGrace(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("within grace issues a pair and keeps the session", func(t *testing.T) {
+		j, _ := newStoredJWT(t, func(c *Config) { c.RefreshReuseGrace = 30 * time.Second })
+		first, err := j.GeneratePair(ctx, "u1", nil)
+		if err != nil {
+			t.Fatalf("generate pair: %v", err)
+		}
+		winner, err := j.Refresh(ctx, first.RefreshToken)
+		if err != nil {
+			t.Fatalf("first refresh: %v", err)
+		}
+		loser, err := j.Refresh(ctx, first.RefreshToken)
+		if err != nil {
+			t.Fatalf("reuse within grace = %v, want a new pair", err)
+		}
+		if mustParseRefresh(t, j, loser.RefreshToken).SessionID != mustParseRefresh(t, j, first.RefreshToken).SessionID {
+			t.Fatal("grace pair left the session")
+		}
+		// Both branches stay usable: neither tab is logged out.
+		if _, err := j.Refresh(ctx, winner.RefreshToken); err != nil {
+			t.Fatalf("winner's token after grace reuse: %v", err)
+		}
+		if _, err := j.Refresh(ctx, loser.RefreshToken); err != nil {
+			t.Fatalf("loser's token after grace reuse: %v", err)
+		}
+	})
+
+	t.Run("past grace revokes as before", func(t *testing.T) {
+		j, store := newStoredJWT(t, func(c *Config) { c.RefreshReuseGrace = 30 * time.Second })
+		first, err := j.GeneratePair(ctx, "u1", nil)
+		if err != nil {
+			t.Fatalf("generate pair: %v", err)
+		}
+		second, err := j.Refresh(ctx, first.RefreshToken)
+		if err != nil {
+			t.Fatalf("first refresh: %v", err)
+		}
+		// Age the first spend past the window.
+		jti := mustParseRefresh(t, j, first.RefreshToken).ID
+		store.mu.Lock()
+		e := store.refresh[jti]
+		e.usedAt = time.Now().Add(-time.Minute)
+		store.refresh[jti] = e
+		store.mu.Unlock()
+
+		if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+			t.Fatalf("reuse past grace = %v, want ErrRefreshReused", err)
+		}
+		if _, err := j.Refresh(ctx, second.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+			t.Fatalf("refresh after reuse past grace = %v, want ErrTokenRevoked", err)
+		}
+	})
+
+	t.Run("grace off is strict", func(t *testing.T) {
+		j, _ := newStoredJWT(t)
+		first, err := j.GeneratePair(ctx, "u1", nil)
+		if err != nil {
+			t.Fatalf("generate pair: %v", err)
+		}
+		if _, err := j.Refresh(ctx, first.RefreshToken); err != nil {
+			t.Fatalf("first refresh: %v", err)
+		}
+		if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+			t.Fatalf("reuse with grace off = %v, want ErrRefreshReused", err)
+		}
+	})
+
+	t.Run("revoked session gets no grace", func(t *testing.T) {
+		j, _ := newStoredJWT(t, func(c *Config) { c.RefreshReuseGrace = 30 * time.Second })
+		first, err := j.GeneratePair(ctx, "u1", nil)
+		if err != nil {
+			t.Fatalf("generate pair: %v", err)
+		}
+		second, err := j.Refresh(ctx, first.RefreshToken)
+		if err != nil {
+			t.Fatalf("first refresh: %v", err)
+		}
+		if err := j.Logout(ctx, second.RefreshToken); err != nil {
+			t.Fatalf("logout: %v", err)
+		}
+		if _, err := j.Refresh(ctx, first.RefreshToken); err == nil {
+			t.Fatal("reuse within grace of a logged-out session succeeded")
+		}
+	})
+}
+
+func TestRefreshReuseGrace_Validation(t *testing.T) {
+	for _, d := range []time.Duration{-time.Second, 6 * time.Minute} {
+		cfg := Config{
+			Secret: testSecret, Issuer: "test", ValidIssuers: []string{"test"},
+			AccessExpire: time.Hour, RefreshExpire: 24 * time.Hour,
+			RefreshReuseGrace: d,
+		}
+		if _, err := newJWT(cfg); err == nil {
+			t.Errorf("refresh_reuse_grace %s accepted, want an error", d)
+		}
+	}
+}

@@ -64,6 +64,12 @@ type RefreshRecord struct {
 	// FamilyIssuedAt is when the family's first token was minted, used to
 	// enforce RefreshAbsoluteExpire across rotations.
 	FamilyIssuedAt time.Time `json:"fiat"`
+	// UsedAt is when the token was first consumed. Stores fill it only on
+	// the record they return alongside ErrRefreshReused; it is what lets
+	// Refresh tell a client racing itself (two tabs, a retried request)
+	// apart from a replay long after the fact. A store that cannot say
+	// leaves it zero, which keeps the strict behaviour: no grace.
+	UsedAt time.Time `json:"uat,omitempty"`
 }
 
 // Store persists refresh-token state. It is what turns a stateless JWT
@@ -79,7 +85,9 @@ type Store interface {
 	// ConsumeRefresh atomically marks jti as used and returns its record.
 	// It returns ErrRefreshUnknown if no live record exists, and
 	// ErrRefreshReused — along with the record, so the caller can revoke
-	// the family — if the token had already been consumed.
+	// the family — if the token had already been consumed. On reuse the
+	// record should carry UsedAt (the first consume) so RefreshReuseGrace
+	// can apply; leaving it zero disables the grace for that store.
 	ConsumeRefresh(ctx context.Context, jti string) (RefreshRecord, error)
 	// RevokeFamily invalidates every refresh token in a family. ttl is how
 	// long the tombstone must outlive the tokens it suppresses, and must be
@@ -103,8 +111,9 @@ type Store interface {
 const memSweepInterval = time.Minute
 
 type memRefresh struct {
-	rec  RefreshRecord
-	used bool
+	rec    RefreshRecord
+	used   bool
+	usedAt time.Time
 }
 
 type memRevocation struct {
@@ -160,9 +169,12 @@ func (m *MemoryStore) ConsumeRefresh(_ context.Context, jti string) (RefreshReco
 	if entry.used {
 		// Keep the record: the caller needs FamilyID to revoke the family,
 		// and a third replay must still report reuse.
-		return entry.rec, ErrRefreshReused
+		rec := entry.rec
+		rec.UsedAt = entry.usedAt
+		return rec, ErrRefreshReused
 	}
 	entry.used = true
+	entry.usedAt = time.Now()
 	m.refresh[jti] = entry
 	return entry.rec, nil
 }

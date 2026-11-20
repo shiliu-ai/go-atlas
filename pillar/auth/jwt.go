@@ -82,6 +82,19 @@ type Config struct {
 	// Leeway absorbs clock drift between the signing and verifying hosts
 	// when validating exp/nbf/iat. Defaults to 30s.
 	Leeway time.Duration `mapstructure:"leeway"`
+	// RefreshReuseGrace is how long after a refresh token was first spent
+	// a second presentation of it is still answered with a fresh pair
+	// instead of revoking the session. Defaults to 0 (strict: any reuse
+	// revokes).
+	//
+	// Strict rotation punishes honest clients: two browser tabs refreshing
+	// at once, or a response lost in flight and retried, look exactly like
+	// a replay and log the user out. A short window — identity providers
+	// typically offer 0–60s, 30s being common — absorbs those races while
+	// a token replayed any later still takes the whole family down. The
+	// window needs the Store to report UsedAt on reuse; one that does not
+	// gets no grace regardless of this setting. Capped at 5m.
+	RefreshReuseGrace time.Duration `mapstructure:"refresh_reuse_grace"`
 
 	// SigningMethod is the JWA algorithm: HS256 (default), HS384, HS512,
 	// RS256/384/512, PS256/384/512, ES256/384/512 or EdDSA. Prefer an
@@ -393,6 +406,11 @@ func (j *JWT) signToken(
 // newJWT applies defaults and resolves key material. It fails rather than
 // falling back to a weak default: an unusable secret or an unknown
 // algorithm is a startup error, not a runtime surprise.
+// maxRefreshReuseGrace bounds RefreshReuseGrace. The grace exists for
+// clients racing themselves, which resolves within seconds; a window of
+// minutes would mostly serve a thief.
+const maxRefreshReuseGrace = 5 * time.Minute
+
 func newJWT(cfg Config) (*JWT, error) {
 	if cfg.AccessExpire == 0 {
 		cfg.AccessExpire = 15 * time.Minute
@@ -420,6 +438,10 @@ func newJWT(cfg Config) (*JWT, error) {
 	}
 	if cfg.Leeway < 0 {
 		return nil, fmt.Errorf("auth: leeway must not be negative, got %s", cfg.Leeway)
+	}
+	if cfg.RefreshReuseGrace < 0 || cfg.RefreshReuseGrace > maxRefreshReuseGrace {
+		return nil, fmt.Errorf("auth: refresh_reuse_grace must be between 0 and %s, got %s",
+			maxRefreshReuseGrace, cfg.RefreshReuseGrace)
 	}
 	if cfg.AccessExpire > cfg.RefreshExpire {
 		return nil, fmt.Errorf("auth: access_expire (%s) must not exceed refresh_expire (%s)",
