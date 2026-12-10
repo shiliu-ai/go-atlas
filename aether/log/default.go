@@ -11,8 +11,8 @@ import (
 type Option func(*slogConfig)
 
 type slogConfig struct {
-	out    io.Writer
-	json   bool
+	out  io.Writer
+	json bool
 }
 
 // WithOutput sets the log output writer.

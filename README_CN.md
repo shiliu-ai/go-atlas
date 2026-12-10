@@ -64,13 +64,17 @@ aether/             以太 — 内置必备组件（始终可用）
   ├── log           结构化日志（基于 slog）
   └── response      统一 JSON API 响应
 pillar/             立柱 — 可插拔基础设施（通过 Pillar() 按需注册）
-  ├── auth          JWT 认证
+  ├── auth          JWT 认证（令牌轮换、重放检测、吊销）
   ├── cache         Redis 缓存 + 分布式锁
   ├── database      GORM（MySQL/PostgreSQL，多命名连接）
+  ├── email         邮件发送（SMTP、腾讯云 SES）
   ├── httpclient    生产级 HTTP 客户端
   ├── oauth         OAuth2 提供商
+  ├── ratelimit     基于 Redis 的分布式限流器
+  ├── scheduler     分布式定时任务调度器
   ├── serviceclient 类型化服务间 RPC
   ├── sms           短信发送（腾讯云）
+  ├── snowflake     分布式 Snowflake Worker ID 自动租约分配
   ├── storage       对象存储（S3/COS/OSS/TOS）
   └── telemetry     OpenTelemetry 链路追踪 + 指标（共享 Resource，OTLP + Prometheus）
 artifact/           神器 — 独立工具集（零框架依赖）
@@ -197,8 +201,8 @@ sms:
   default:
     driver: "tencentcloud"
     tencent:
-      secret_id: "${SMS_SECRET_ID}"
-      secret_key: "${SMS_SECRET_KEY}"
+      secret_id: ""         # 建议通过环境变量 APP_SMS_DEFAULT_TENCENT_SECRET_ID 注入
+      secret_key: ""        # 建议通过环境变量 APP_SMS_DEFAULT_TENCENT_SECRET_KEY 注入
       app_id: "1400000000"
       sign: "YourAppName"
       region: "ap-guangzhou"
@@ -375,12 +379,12 @@ jwt.RevokeAll(ctx, userID)        // 全端下线（改密码等场景）
 ```yaml
 # 签发方，同时也验证自己签的令牌：
 auth:
-  issuer: "go-account"
-  valid_issuers: ["go-account"]
+  issuer: "auth-service"
+  valid_issuers: ["auth-service"]
 
-# 只验证 go-account 令牌的服务：
+# 只验证 auth-service 令牌的服务：
 auth:
-  valid_issuers: ["go-account"]   # issuer 留空：它不签发任何东西
+  valid_issuers: ["auth-service"]   # issuer 留空：它不签发任何东西
 ```
 
 `valid_issuers` 是列表，是为了让签发方改名不必停机 —— 过渡期两个名字都收，切完

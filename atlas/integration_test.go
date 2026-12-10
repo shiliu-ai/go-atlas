@@ -75,9 +75,9 @@ type healthPillar struct {
 	healthy bool
 }
 
-func (p *healthPillar) Name() string                   { return p.name }
-func (p *healthPillar) Init(_ *atlas.Core) error       { return nil }
-func (p *healthPillar) Stop(_ context.Context) error   { return nil }
+func (p *healthPillar) Name() string                 { return p.name }
+func (p *healthPillar) Init(_ *atlas.Core) error     { return nil }
+func (p *healthPillar) Stop(_ context.Context) error { return nil }
 func (p *healthPillar) Health(_ context.Context) error {
 	if !p.healthy {
 		return fmt.Errorf("%s is unhealthy", p.name)
@@ -92,9 +92,9 @@ type middlewarePillar struct {
 	headerVal string
 }
 
-func (p *middlewarePillar) Name() string                   { return p.name }
-func (p *middlewarePillar) Init(_ *atlas.Core) error       { return nil }
-func (p *middlewarePillar) Stop(_ context.Context) error   { return nil }
+func (p *middlewarePillar) Name() string                 { return p.name }
+func (p *middlewarePillar) Init(_ *atlas.Core) error     { return nil }
+func (p *middlewarePillar) Stop(_ context.Context) error { return nil }
 func (p *middlewarePillar) Middleware() []gin.HandlerFunc {
 	return []gin.HandlerFunc{
 		func(c *gin.Context) {

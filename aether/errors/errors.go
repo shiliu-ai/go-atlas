@@ -83,12 +83,12 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("[%d] %s", e.code, msg)
 }
 
-func (e *Error) Code() Code       { return e.code }
-func (e *Error) Message() string   { return e.message }
-func (e *Error) MsgKey() string    { return e.msgKey }
-func (e *Error) MsgArgs() []any    { return e.msgArgs }
-func (e *Error) HTTPStatus() int   { return e.httpStatus }
-func (e *Error) Unwrap() error     { return e.cause }
+func (e *Error) Code() Code      { return e.code }
+func (e *Error) Message() string { return e.message }
+func (e *Error) MsgKey() string  { return e.msgKey }
+func (e *Error) MsgArgs() []any  { return e.msgArgs }
+func (e *Error) HTTPStatus() int { return e.httpStatus }
+func (e *Error) Unwrap() error   { return e.cause }
 
 // Is reports whether target matches this error by business code.
 // This allows errors.Is(New(CodeNotFound, "user not found"), ErrNotFound) to return true.

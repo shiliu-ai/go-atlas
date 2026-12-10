@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const cliClient = "vibeknow-cli"
+const cliClient = "acme-cli"
 
 // storedJWTWithClients builds an instance with the shipped shape of a
 // two-class deployment: a short browser window and a long CLI one.
@@ -143,11 +143,11 @@ func TestClientPolicy_UnknownClientIsRejected(t *testing.T) {
 	ctx := context.Background()
 	j, _ := storedJWTWithClients(t)
 
-	_, err := j.GeneratePair(ctx, "u1", nil, WithClient("vibeknow-cl1"))
+	_, err := j.GeneratePair(ctx, "u1", nil, WithClient("acme-cl1"))
 	if err == nil {
 		t.Fatal("an unregistered client id was accepted")
 	}
-	if !strings.Contains(err.Error(), "vibeknow-cl1") {
+	if !strings.Contains(err.Error(), "acme-cl1") {
 		t.Errorf("error does not name the client: %v", err)
 	}
 }

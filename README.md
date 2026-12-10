@@ -64,13 +64,17 @@ aether/             The divine air — built-in essentials (always available)
   ├── log           Structured logging (slog-based)
   └── response      Unified JSON API responses
 pillar/             The columns — pluggable infrastructure (opt-in via Pillar())
-  ├── auth          JWT authentication
+  ├── auth          JWT authentication (rotation, replay detection, revocation)
   ├── cache         Redis cache + distributed locks
   ├── database      GORM (MySQL/PostgreSQL, multiple named connections)
+  ├── email         Email sending (SMTP, Tencent Cloud SES)
   ├── httpclient    Production-ready HTTP client
   ├── oauth         OAuth2 providers
+  ├── ratelimit     Distributed Redis rate limiter
+  ├── scheduler     Distributed cron scheduler
   ├── serviceclient Typed inter-service RPC
   ├── sms           SMS sending (Tencent Cloud)
+  ├── snowflake     Distributed Snowflake worker-ID allocator with lease
   ├── storage       Object storage (S3/COS/OSS/TOS)
   └── telemetry     OpenTelemetry tracing + metrics (unified Resource, OTLP + Prometheus)
 artifact/           Divine tools — standalone utilities (zero framework dependency)
@@ -197,8 +201,8 @@ sms:
   default:
     driver: "tencentcloud"
     tencent:
-      secret_id: "${SMS_SECRET_ID}"
-      secret_key: "${SMS_SECRET_KEY}"
+      secret_id: ""         # override via APP_SMS_DEFAULT_TENCENT_SECRET_ID
+      secret_key: ""        # override via APP_SMS_DEFAULT_TENCENT_SECRET_KEY
       app_id: "1400000000"
       sign: "YourAppName"
       region: "ap-guangzhou"
@@ -389,12 +393,12 @@ tokens it verifies. Neither falls back to the other.
 ```yaml
 # The service that mints tokens, and also verifies its own:
 auth:
-  issuer: "go-account"
-  valid_issuers: ["go-account"]
+  issuer: "auth-service"
+  valid_issuers: ["auth-service"]
 
-# A service that only verifies go-account's tokens:
+# A service that only verifies auth-service's tokens:
 auth:
-  valid_issuers: ["go-account"]   # issuer stays empty: it signs nothing
+  valid_issuers: ["auth-service"]   # issuer stays empty: it signs nothing
 ```
 
 `valid_issuers` is a list so an issuer can be renamed without an outage —

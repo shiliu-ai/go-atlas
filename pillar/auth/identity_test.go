@@ -41,11 +41,11 @@ func mintFor(t *testing.T, issuer string, audience []string) string {
 // them. The verifiers name the minter and leave their own issuer empty,
 // which is both what they mean and what works.
 func TestVerifyOnlyServiceAcceptsTheIssuersTokens(t *testing.T) {
-	token := mintFor(t, "go-account", nil)
+	token := mintFor(t, "auth-service", nil)
 
 	verifier, err := newJWT(Config{
 		Secret:       testSecret,
-		ValidIssuers: []string{"go-account"},
+		ValidIssuers: []string{"auth-service"},
 		AccessExpire: time.Hour,
 	})
 	if err != nil {
@@ -55,8 +55,8 @@ func TestVerifyOnlyServiceAcceptsTheIssuersTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verifier rejected the issuer's token: %v", err)
 	}
-	if claims.Issuer != "go-account" {
-		t.Errorf("iss = %q, want %q", claims.Issuer, "go-account")
+	if claims.Issuer != "auth-service" {
+		t.Errorf("iss = %q, want %q", claims.Issuer, "auth-service")
 	}
 }
 
@@ -66,12 +66,12 @@ func TestVerifyOnlyServiceAcceptsTheIssuersTokens(t *testing.T) {
 // name on the tokens it receives. Before the split, this configuration
 // rejected every request.
 func TestIssuerAloneDoesNotGateVerification(t *testing.T) {
-	token := mintFor(t, "go-account", nil)
+	token := mintFor(t, "auth-service", nil)
 
 	verifier, err := newJWT(Config{
 		Secret:       testSecret,
-		Issuer:       "vibeknow", // what it would stamp, if it ever signed
-		ValidIssuers: []string{"go-account"},
+		Issuer:       "service-b", // what it would stamp, if it ever signed
+		ValidIssuers: []string{"auth-service"},
 		AccessExpire: time.Hour,
 	})
 	if err != nil {
@@ -108,7 +108,7 @@ func TestValidIssuers_AcceptsAnyListedIssuer(t *testing.T) {
 func TestValidIssuers_RejectsUnlistedAndMissing(t *testing.T) {
 	verifier, err := newJWT(Config{
 		Secret:       testSecret,
-		ValidIssuers: []string{"go-account"},
+		ValidIssuers: []string{"auth-service"},
 		AccessExpire: time.Hour,
 	})
 	if err != nil {
@@ -144,19 +144,19 @@ func TestValidIssuers_RejectsUnlistedAndMissing(t *testing.T) {
 func TestValidAudiences_VerifyOnlyService(t *testing.T) {
 	verifier, err := newJWT(Config{
 		Secret:         testSecret,
-		ValidAudiences: []string{"figlens"},
+		ValidAudiences: []string{"service-a"},
 		AccessExpire:   time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("newJWT: %v", err)
 	}
-	if _, err := verifier.ParseAccess(mintFor(t, "go-account", []string{"figlens"})); err != nil {
+	if _, err := verifier.ParseAccess(mintFor(t, "auth-service", []string{"service-a"})); err != nil {
 		t.Fatalf("token addressed to this service was rejected: %v", err)
 	}
-	if _, err := verifier.ParseAccess(mintFor(t, "go-account", []string{"vibeknow"})); err == nil {
+	if _, err := verifier.ParseAccess(mintFor(t, "auth-service", []string{"service-b"})); err == nil {
 		t.Fatal("accepted a token addressed to another service")
 	}
-	if _, err := verifier.ParseAccess(mintFor(t, "go-account", nil)); err == nil {
+	if _, err := verifier.ParseAccess(mintFor(t, "auth-service", nil)); err == nil {
 		t.Fatal("accepted a token carrying no audience at all")
 	}
 }
@@ -214,7 +214,7 @@ func TestIdentityConfig_Accepted(t *testing.T) {
 		cfg  Config
 	}{
 		{"neither half configured", Config{Secret: testSecret}},
-		{"verify only", Config{Secret: testSecret, ValidIssuers: []string{"go-account"}}},
+		{"verify only", Config{Secret: testSecret, ValidIssuers: []string{"auth-service"}}},
 		{"sign and verify its own", Config{
 			Secret: testSecret, Issuer: "svc", ValidIssuers: []string{"svc"},
 			Audience: []string{"svc"}, ValidAudiences: []string{"svc"},

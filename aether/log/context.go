@@ -8,7 +8,7 @@ import (
 type contextKey int
 
 const (
-	traceIDKey   contextKey = iota
+	traceIDKey contextKey = iota
 	requestIDKey
 	fieldsKey
 )
