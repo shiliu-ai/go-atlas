@@ -95,6 +95,12 @@ type Response struct {
 	body []byte
 }
 
+// NewResponse constructs a Response from an *http.Response and its body bytes.
+// Useful for building fakes/mocks (e.g. implementing serviceclient.Service in tests).
+func NewResponse(resp *http.Response, body []byte) *Response {
+	return &Response{Response: resp, body: body}
+}
+
 // Bytes returns the response body as bytes.
 func (r *Response) Bytes() []byte { return r.body }
 

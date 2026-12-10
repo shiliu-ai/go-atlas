@@ -241,6 +241,8 @@ middleware:
     allow_origins: ["*"]
     allow_methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
     allow_headers: ["Origin", "Content-Type", "Authorization", "X-Request-ID"]
+    # allow_credentials: false  # 仅在显式 allow_origins 白名单下允许开启，禁止与 "*" 同时使用
+    # expose_headers: []
     max_age: 86400
   rate_limit:
     rate: 100
@@ -713,7 +715,7 @@ Atlas 默认注册以下中间件：
 | **CORS** | 可配置的跨域资源共享 |
 | **Rate Limit** | 滑动窗口限流器（需配置） |
 
-实现 `MiddlewareProvider` 接口的 Pillar（如 telemetry、serviceclient）会自动注入中间件，位于核心默认中间件与用户自定义中间件之间。
+实现 `PreMiddlewareProvider` 接口的 Pillar（如 telemetry）会挂载在 Recovery 之后、核心默认中间件之前，使访问日志自动携带 `trace_id`/`span_id`，且被限流/拒绝的请求也能纳入 HTTP 指标。实现 `MiddlewareProvider` 接口的 Pillar（如 serviceclient）会自动注入在核心默认中间件与用户自定义中间件之间。
 
 日志系统上下文感知——Trace ID 和 Request ID 自动贯穿整条链路。
 

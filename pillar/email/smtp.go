@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const defaultSMTPTimeout = 30 * time.Second
+
 // smtpClient implements Email using SMTP.
 type smtpClient struct {
 	cfg SMTPConfig
@@ -25,16 +27,82 @@ func NewSMTP(cfg SMTPConfig) (Email, error) {
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("email/smtp: host is required")
 	}
+	if err := validateHeaderValue("host", cfg.Host); err != nil {
+		return nil, err
+	}
 	if cfg.From == "" {
 		return nil, fmt.Errorf("email/smtp: from is required")
+	}
+	if err := validateHeaderValue("from", cfg.From); err != nil {
+		return nil, err
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 587
 	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultSMTPTimeout
+	}
 	return &smtpClient{cfg: cfg}, nil
 }
 
-func (s *smtpClient) Send(_ context.Context, req *SendRequest) error {
+// validateHeaderValue rejects CR, LF, and NUL bytes to prevent SMTP/MIME
+// header injection.
+func validateHeaderValue(field, value string) error {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("email/smtp: invalid %s: header value must not contain CR, LF, or NUL", field)
+	}
+	return nil
+}
+
+func validateSendRequest(from string, req *SendRequest) error {
+	if err := validateHeaderValue("from", from); err != nil {
+		return err
+	}
+	for _, addr := range req.To {
+		if err := validateHeaderValue("to", addr); err != nil {
+			return err
+		}
+	}
+	for _, addr := range req.Cc {
+		if err := validateHeaderValue("cc", addr); err != nil {
+			return err
+		}
+	}
+	for _, addr := range req.Bcc {
+		if err := validateHeaderValue("bcc", addr); err != nil {
+			return err
+		}
+	}
+	if req.ReplyTo != "" {
+		if err := validateHeaderValue("reply_to", req.ReplyTo); err != nil {
+			return err
+		}
+	}
+	if err := validateHeaderValue("subject", req.Subject); err != nil {
+		return err
+	}
+	if req.ContentType != "" {
+		if err := validateHeaderValue("content_type", string(req.ContentType)); err != nil {
+			return err
+		}
+	}
+	for _, att := range req.Attachments {
+		if err := validateHeaderValue("attachment filename", att.Filename); err != nil {
+			return err
+		}
+		if att.MIMEType != "" {
+			if err := validateHeaderValue("attachment mime_type", att.MIMEType); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *smtpClient) Send(ctx context.Context, req *SendRequest) error {
+	if req == nil {
+		return ErrInvalidRecipient
+	}
 	if req.TemplateID != "" {
 		return ErrTemplateNotSupported
 	}
@@ -49,16 +117,29 @@ func (s *smtpClient) Send(_ context.Context, req *SendRequest) error {
 	if req.From != "" {
 		from = req.From
 	}
+	if err := validateSendRequest(from, req); err != nil {
+		return err
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.Timeout)
+		defer cancel()
+	}
 
 	msg := s.buildMessage(from, req)
 	recipients := s.collectRecipients(req)
 	addr := net.JoinHostPort(s.cfg.Host, fmt.Sprintf("%d", s.cfg.Port))
-	auth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
 
-	if s.cfg.TLS {
-		return s.sendWithTLS(addr, auth, from, recipients, msg)
+	var auth smtp.Auth
+	if s.cfg.Username != "" {
+		auth = smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
 	}
-	return smtp.SendMail(addr, auth, from, recipients, msg)
+
+	return s.sendSMTP(ctx, addr, auth, from, recipients, msg)
 }
 
 func (s *smtpClient) Ping(ctx context.Context) error {
@@ -71,14 +152,41 @@ func (s *smtpClient) Ping(ctx context.Context) error {
 	return conn.Close()
 }
 
-// sendWithTLS sends email over a direct TLS connection (port 465).
-func (s *smtpClient) sendWithTLS(addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
-	tlsConfig := &tls.Config{ServerName: s.cfg.Host}
-	conn, err := tls.Dial("tcp", addr, tlsConfig)
-	if err != nil {
-		return fmt.Errorf("email/smtp: tls dial: %w", err)
+// sendSMTP dials the SMTP server with context cancellation and deadline
+// enforcement, supporting both direct TLS (port 465) and STARTTLS (port 587).
+func (s *smtpClient) sendSMTP(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	tlsConfig := &tls.Config{
+		ServerName: s.cfg.Host,
+		MinVersion: tls.VersionTLS12,
+	}
+	dialer := &net.Dialer{Timeout: s.cfg.Timeout}
+
+	var (
+		conn net.Conn
+		err  error
+	)
+	if s.cfg.TLS {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("email/smtp: tls dial: %w", err)
+		}
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("email/smtp: dial: %w", err)
+		}
 	}
 	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	// Interrupt any blocked SMTP I/O immediately if ctx is cancelled.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	client, err := smtp.NewClient(conn, s.cfg.Host)
 	if err != nil {
@@ -86,8 +194,18 @@ func (s *smtpClient) sendWithTLS(addr string, auth smtp.Auth, from string, to []
 	}
 	defer client.Close()
 
-	if err = client.Auth(auth); err != nil {
-		return fmt.Errorf("email/smtp: auth: %w", err)
+	if !s.cfg.TLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err = client.StartTLS(tlsConfig); err != nil {
+				return fmt.Errorf("email/smtp: starttls: %w", err)
+			}
+		}
+	}
+
+	if auth != nil {
+		if err = client.Auth(auth); err != nil {
+			return fmt.Errorf("email/smtp: auth: %w", err)
+		}
 	}
 	if err = client.Mail(from); err != nil {
 		return fmt.Errorf("email/smtp: mail from: %w", err)

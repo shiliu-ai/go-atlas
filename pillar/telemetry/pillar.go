@@ -86,10 +86,40 @@ func Pillar(opts ...Option) atlas.Option {
 func Of(a *atlas.Atlas) *Telemetry { return atlas.Use[*Telemetry](a) }
 
 var (
-	_ atlas.Pillar             = (*Telemetry)(nil)
-	_ atlas.MiddlewareProvider = (*Telemetry)(nil)
-	_ atlas.RouteProvider      = (*Telemetry)(nil)
+	_ atlas.Pillar                = (*Telemetry)(nil)
+	_ atlas.MiddlewareProvider    = (*Telemetry)(nil)
+	_ atlas.PreMiddlewareProvider = (*Telemetry)(nil)
+	_ atlas.RouteProvider         = (*Telemetry)(nil)
+
+	registerLogExtractorOnce sync.Once
 )
+
+// registerOTelLogExtractor installs a one-time aether/log ContextExtractor
+// that pulls trace_id and span_id from the active OpenTelemetry span context,
+// keeping aether/log free of OTel dependencies while automatically correlating
+// logs with traces whenever telemetry is enabled.
+func registerOTelLogExtractor() {
+	registerLogExtractorOnce.Do(func() {
+		log.RegisterExtractor(func(ctx context.Context) []log.Field {
+			if ctx == nil {
+				return nil
+			}
+			sc := trace.SpanFromContext(ctx).SpanContext()
+			if !sc.HasTraceID() {
+				return nil
+			}
+			var fields []log.Field
+			// Avoid duplicating trace_id if the caller explicitly set one via log.WithTraceID.
+			if log.TraceIDFromContext(ctx) == "" {
+				fields = append(fields, log.F("trace_id", sc.TraceID().String()))
+			}
+			if sc.HasSpanID() {
+				fields = append(fields, log.F("span_id", sc.SpanID().String()))
+			}
+			return fields
+		})
+	})
+}
 
 // Name returns the pillar name used in the config section and logs.
 func (t *Telemetry) Name() string { return "telemetry" }
@@ -172,6 +202,7 @@ func (t *Telemetry) Init(core *atlas.Core) (err error) {
 		}
 	}
 
+	registerOTelLogExtractor()
 	return nil
 }
 
@@ -199,6 +230,14 @@ func (t *Telemetry) Stop(ctx context.Context) error {
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// PreMiddleware mounts the HTTP RED/tracing middleware early in the Atlas
+// chain (right after Recovery, before RequestID/Logging/CORS/RateLimit) so
+// that access logs carry trace_id/span_id and rejected requests (e.g. 429)
+// are still captured in HTTP metrics.
+func (t *Telemetry) PreMiddleware() []gin.HandlerFunc {
+	return t.Middleware()
 }
 
 // Middleware contributes the HTTP RED middleware to the Atlas chain.

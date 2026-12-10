@@ -12,11 +12,13 @@ import (
 
 // serverConfig holds HTTP server configuration.
 type serverConfig struct {
-	Port            int           `mapstructure:"port"`
-	Name            string        `mapstructure:"name"`
-	ReadTimeout     time.Duration `mapstructure:"read_timeout"`
-	WriteTimeout    time.Duration `mapstructure:"write_timeout"`
-	ShutdownTimeout time.Duration `mapstructure:"shutdown_timeout"`
+	Port              int           `mapstructure:"port"`
+	Name              string        `mapstructure:"name"`
+	ReadTimeout       time.Duration `mapstructure:"read_timeout"`
+	ReadHeaderTimeout time.Duration `mapstructure:"read_header_timeout"`
+	WriteTimeout      time.Duration `mapstructure:"write_timeout"`
+	IdleTimeout       time.Duration `mapstructure:"idle_timeout"`
+	ShutdownTimeout   time.Duration `mapstructure:"shutdown_timeout"`
 	// PreShutdownDelay, if > 0, is how long shutdown() waits after marking the
 	// instance draining (so load balancers drain it via /readyz) before it
 	// stops the HTTP server. Default 0 disables the delay.
@@ -43,8 +45,14 @@ func newServer(cfg serverConfig) *server {
 	if cfg.ReadTimeout == 0 {
 		cfg.ReadTimeout = 30 * time.Second
 	}
+	if cfg.ReadHeaderTimeout == 0 {
+		cfg.ReadHeaderTimeout = 10 * time.Second
+	}
 	if cfg.WriteTimeout == 0 {
 		cfg.WriteTimeout = 30 * time.Second
+	}
+	if cfg.IdleTimeout == 0 {
+		cfg.IdleTimeout = 60 * time.Second
 	}
 	if cfg.ShutdownTimeout == 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
@@ -75,10 +83,12 @@ func newServer(cfg serverConfig) *server {
 // before the listener is up.
 func (s *server) listen() (net.Listener, error) {
 	s.srv = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.cfg.Port),
-		Handler:      s.engine,
-		ReadTimeout:  s.cfg.ReadTimeout,
-		WriteTimeout: s.cfg.WriteTimeout,
+		Addr:              fmt.Sprintf(":%d", s.cfg.Port),
+		Handler:           s.engine,
+		ReadTimeout:       s.cfg.ReadTimeout,
+		ReadHeaderTimeout: s.cfg.ReadHeaderTimeout,
+		WriteTimeout:      s.cfg.WriteTimeout,
+		IdleTimeout:       s.cfg.IdleTimeout,
 	}
 
 	ln, err := net.Listen("tcp", s.srv.Addr)

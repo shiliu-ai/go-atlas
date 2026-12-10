@@ -31,6 +31,16 @@ type MiddlewareProvider interface {
 	Middleware() []gin.HandlerFunc
 }
 
+// PreMiddlewareProvider is an optional interface for Pillars whose middleware
+// must wrap the core request pipeline (after Recovery, before RequestID,
+// Logging, CORS, and RateLimit) — for example OpenTelemetry HTTP tracing and
+// metrics. If a Pillar implements both PreMiddlewareProvider and
+// MiddlewareProvider, Atlas mounts PreMiddleware() in the early slot and does
+// not mount Middleware() a second time.
+type PreMiddlewareProvider interface {
+	PreMiddleware() []gin.HandlerFunc
+}
+
 // RouteProvider is implemented by Pillars that need to mount HTTP routes on
 // the service base group (for example the telemetry pillar exposing
 // /metrics). Called once after middleware is wired and before Run.

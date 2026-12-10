@@ -2,6 +2,7 @@ package atlas
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,12 @@ const maxPreShutdownDelay = 2 * time.Minute
 func (a *Atlas) run(ctx context.Context) error {
 	a.logger.Info(ctx, "atlas starting", log.F("name", a.name))
 
+	// runCtx is passed to all Pillar Starters and cancelled as soon as shutdown
+	// begins (on signal, listener failure, or component error) so background
+	// loops stop promptly rather than lingering on context.Background().
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	// Start Pillars that implement Starter.
 	errCh := make(chan error, len(a.registry.Pillars())+1)
 	for _, p := range a.registry.Pillars() {
@@ -29,7 +36,7 @@ func (a *Atlas) run(ctx context.Context) error {
 			go func(s Starter, name string) {
 				defer func() {
 					if r := recover(); r != nil {
-						a.logger.Error(ctx, "pillar panic recovered",
+						a.logger.Error(runCtx, "pillar panic recovered",
 							log.F("pillar", name),
 							log.F("error", r),
 							log.F("stack", string(debug.Stack())),
@@ -37,8 +44,13 @@ func (a *Atlas) run(ctx context.Context) error {
 						errCh <- fmt.Errorf("pillar %s panicked: %v", name, r)
 					}
 				}()
-				a.logger.Info(ctx, "pillar starting", log.F("pillar", name))
-				if err := s.Start(ctx); err != nil {
+				a.logger.Info(runCtx, "pillar starting", log.F("pillar", name))
+				if err := s.Start(runCtx); err != nil {
+					// Ignore expected cancellation errors emitted while shutting down
+					// so a cancelling parent ctx isn't misclassified as a component failure.
+					if runCtx.Err() != nil && stderrors.Is(err, context.Canceled) {
+						return
+					}
 					errCh <- err
 				}
 			}(s, p.Name())
@@ -50,7 +62,9 @@ func (a *Atlas) run(ctx context.Context) error {
 	ln, err := a.srv.listen()
 	if err != nil {
 		a.logger.Error(ctx, "http server listen failed", log.F("error", err))
-		return a.shutdown(context.Background())
+		runCancel()
+		shutdownErr := a.shutdown(context.Background())
+		return stderrors.Join(err, shutdownErr)
 	}
 
 	// Serve requests in a goroutine.
@@ -71,15 +85,18 @@ func (a *Atlas) run(ctx context.Context) error {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
+	var runErr error
 	select {
 	case sig := <-quit:
 		a.logger.Info(ctx, "received signal", log.F("signal", sig.String()))
 	case err := <-errCh:
 		a.logger.Error(ctx, "component error", log.F("error", err))
+		runErr = err
 	case <-ctx.Done():
 		a.logger.Info(ctx, "context cancelled")
 	}
 	signal.Stop(quit)
+	runCancel()
 
 	// During shutdown a second signal must abort the drain delay and force a
 	// faster stop — operators expect a second Ctrl-C / SIGTERM to cut the wait
@@ -88,7 +105,8 @@ func (a *Atlas) run(ctx context.Context) error {
 	// shutdown timeout both observe it.
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return a.shutdown(shutdownCtx)
+	shutdownErr := a.shutdown(shutdownCtx)
+	return stderrors.Join(runErr, shutdownErr)
 }
 
 // shutdown performs graceful shutdown: mark the instance draining (so load

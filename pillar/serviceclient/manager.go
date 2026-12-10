@@ -12,9 +12,10 @@ import (
 // Manager manages named service clients.
 // It acts as a service registry, mapping service names to their HTTP clients.
 type Manager struct {
-	clients  map[string]*Client
-	defaults httpclient.Config
-	logger   log.Logger
+	clients        map[string]*Client
+	defaults       httpclient.Config
+	logger         log.Logger
+	forwardHeaders []string
 }
 
 // Get returns the client for the named service.
@@ -46,10 +47,15 @@ func (m *Manager) Names() []string {
 	return names
 }
 
-// Ping checks connectivity to the named service by sending a GET /health request.
+// Ping checks connectivity to the named service by sending a GET request to
+// its configured health path (default "/healthz").
 // Returns nil if the service responds with a 2xx status code.
 func (c *Client) Ping(ctx context.Context) error {
-	resp, err := c.DoRaw(ctx, http.MethodGet, "/health", nil)
+	path := c.healthPath
+	if path == "" {
+		path = "/healthz"
+	}
+	resp, err := c.DoRaw(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return fmt.Errorf("serviceclient[%s]: ping failed: %w", c.name, err)
 	}

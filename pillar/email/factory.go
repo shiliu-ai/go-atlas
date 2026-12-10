@@ -1,6 +1,9 @@
 package email
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // DefaultName is the key used by Default().
 const DefaultName = "default"
@@ -14,12 +17,13 @@ type Config struct {
 
 // SMTPConfig holds SMTP driver configuration.
 type SMTPConfig struct {
-	Host     string `mapstructure:"host"`     // SMTP server address
-	Port     int    `mapstructure:"port"`     // Port (25/465/587), defaults to 587
-	Username string `mapstructure:"username"` // Auth username
-	Password string `mapstructure:"password"` // Auth password
-	From     string `mapstructure:"from"`     // Default sender address
-	TLS      bool   `mapstructure:"tls"`      // Enable direct TLS (for port 465)
+	Host     string        `mapstructure:"host"`     // SMTP server address
+	Port     int           `mapstructure:"port"`     // Port (25/465/587), defaults to 587
+	Username string        `mapstructure:"username"` // Auth username
+	Password string        `mapstructure:"password"` // Auth password
+	From     string        `mapstructure:"from"`     // Default sender address
+	TLS      bool          `mapstructure:"tls"`      // Enable direct TLS (for port 465)
+	Timeout  time.Duration `mapstructure:"timeout"`  // Dial and I/O timeout, defaults to 30s
 }
 
 // TencentConfig holds Tencent Cloud SES configuration.

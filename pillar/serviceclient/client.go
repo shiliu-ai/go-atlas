@@ -107,12 +107,24 @@ func newServiceError(serviceName, method, path string, code errors.Code, message
 	}
 }
 
+func newServiceErrorWithStatus(serviceName, method, path string, httpStatus int, code errors.Code, message string) *ServiceError {
+	return &ServiceError{
+		serviceName: serviceName,
+		method:      method,
+		path:        path,
+		err:         errors.New(code, message).WithHTTPStatus(httpStatus),
+	}
+}
+
 // ServiceConfig holds configuration for a single upstream service.
 type ServiceConfig struct {
 	BaseURL    string        `mapstructure:"base_url"`
 	Timeout    time.Duration `mapstructure:"timeout"`
 	MaxRetries int           `mapstructure:"max_retries"`
 	RetryWait  time.Duration `mapstructure:"retry_wait"`
+	// HealthPath overrides the path probed by Client.Ping. Defaults to "/healthz"
+	// to match Atlas's built-in health endpoint.
+	HealthPath string `mapstructure:"health_path"`
 }
 
 // RequestOption configures a single outgoing request.
@@ -181,10 +193,11 @@ func WithRawBody(reader io.Reader, contentType string) RequestOption {
 // Client is an HTTP client bound to a specific upstream service.
 // It implements the Service interface.
 type Client struct {
-	name    string
-	baseURL string
-	http    *httpclient.Client
-	logger  log.Logger
+	name       string
+	baseURL    string
+	healthPath string
+	http       *httpclient.Client
+	logger     log.Logger
 }
 
 // compile-time interface check
@@ -204,11 +217,17 @@ func newClient(name string, cfg ServiceConfig, defaults httpclient.Config, logge
 		hcfg.RetryWait = cfg.RetryWait
 	}
 
+	healthPath := cfg.HealthPath
+	if healthPath == "" {
+		healthPath = "/healthz"
+	}
+
 	return &Client{
-		name:    name,
-		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
-		http:    httpclient.NewClient(hcfg, logger),
-		logger:  logger,
+		name:       name,
+		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
+		healthPath: healthPath,
+		http:       httpclient.NewClient(hcfg, logger),
+		logger:     logger,
 	}
 }
 
@@ -325,7 +344,17 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 	span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
 
 	// Non-2xx HTTP status.
+	// Atlas upstream services return HTTP 4xx/5xx with the standard R{code, message}
+	// JSON envelope. Try unwrapping that envelope first so callers (and response.Err)
+	// preserve the upstream business code and localized message rather than leaking
+	// a raw truncated JSON string.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var envelope serviceResponse
+		if err := json.Unmarshal(resp.Bytes(), &envelope); err == nil && envelope.Code != 0 && envelope.Message != "" {
+			span.SetAttributes(attribute.Int("service.business_code", envelope.Code))
+			span.SetStatus(codes.Error, envelope.Message)
+			return newServiceErrorWithStatus(c.Name(), method, path, resp.StatusCode, errors.Code(envelope.Code), envelope.Message)
+		}
 		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateBytes(resp.Bytes(), 200))
 		span.SetStatus(codes.Error, msg)
 		return newServiceError(c.Name(), method, path, errors.Code(resp.StatusCode), msg)

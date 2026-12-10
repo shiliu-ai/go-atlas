@@ -501,6 +501,52 @@ func TestHTTPMiddleware_ExemplarCarriesTraceID(t *testing.T) {
 	}
 }
 
+func TestOTelLogExtractor_ExtractsTraceAndSpanID(t *testing.T) {
+	registerOTelLogExtractor()
+
+	spanRec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(spanRec),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	ctx, span := tp.Tracer("test").Start(context.Background(), "op")
+	defer span.End()
+
+	wantTraceID := span.SpanContext().TraceID().String()
+	wantSpanID := span.SpanContext().SpanID().String()
+
+	fields := log.ExtractFromContext(ctx)
+	var gotTrace, gotSpan string
+	for _, f := range fields {
+		switch f.Key {
+		case "trace_id":
+			gotTrace, _ = f.Value.(string)
+		case "span_id":
+			gotSpan, _ = f.Value.(string)
+		}
+	}
+	if gotTrace != wantTraceID {
+		t.Fatalf("trace_id = %q, want %q", gotTrace, wantTraceID)
+	}
+	if gotSpan != wantSpanID {
+		t.Fatalf("span_id = %q, want %q", gotSpan, wantSpanID)
+	}
+
+	// If the caller explicitly set log.WithTraceID, trace_id must not be duplicated.
+	ctxWithExplicit := log.WithTraceID(ctx, "explicit-id")
+	traceCount := 0
+	for _, f := range log.ExtractFromContext(ctxWithExplicit) {
+		if f.Key == "trace_id" {
+			traceCount++
+		}
+	}
+	if traceCount != 1 {
+		t.Fatalf("expected 1 trace_id field when explicit trace_id is set, got %d", traceCount)
+	}
+}
+
 // --- OTel internal error routing ---
 
 // capturingLogger records Error() calls for assertion. Only Error is used by

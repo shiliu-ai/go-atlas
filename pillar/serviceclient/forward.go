@@ -16,6 +16,7 @@ const headersKey contextKeyType = iota
 // from incoming requests to outgoing service calls.
 var headersToForward = []string{
 	"Authorization",
+	"Accept-Language",
 	"X-Request-ID",
 	"X-Trace-ID",
 }

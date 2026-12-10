@@ -241,6 +241,8 @@ middleware:
     allow_origins: ["*"]
     allow_methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
     allow_headers: ["Origin", "Content-Type", "Authorization", "X-Request-ID"]
+    # allow_credentials: false  # requires explicit allow_origins (cannot combine with "*")
+    # expose_headers: []
     max_age: 86400
   rate_limit:
     rate: 100
@@ -738,7 +740,7 @@ Atlas registers these middleware by default:
 | **CORS** | Configurable cross-origin resource sharing |
 | **Rate Limit** | Sliding window rate limiter (if configured) |
 
-Pillars that implement `MiddlewareProvider` (e.g. telemetry, serviceclient) automatically inject their middleware between core defaults and user middleware.
+Pillars that implement `PreMiddlewareProvider` (e.g. telemetry) wrap the core request pipeline right after Recovery so access logs carry `trace_id`/`span_id` and rejected requests are recorded in HTTP metrics. Pillars that implement `MiddlewareProvider` (e.g. serviceclient) inject their middleware between core defaults and user middleware.
 
 Logging is context-aware — trace IDs and request IDs flow through automatically.
 

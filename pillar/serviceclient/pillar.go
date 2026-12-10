@@ -6,8 +6,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/shiliu-ai/go-atlas/atlas"
 	"github.com/shiliu-ai/go-atlas/aether/log"
+	"github.com/shiliu-ai/go-atlas/atlas"
 	"github.com/shiliu-ai/go-atlas/pillar/httpclient"
 )
 
@@ -29,6 +29,15 @@ func Of(a *atlas.Atlas) *Manager {
 
 // Option configures the serviceclient Pillar.
 type Option func(*Manager)
+
+// WithForwardHeaders adds extra incoming request headers to forward
+// automatically to downstream service calls (in addition to Authorization,
+// Accept-Language, X-Request-ID, and X-Trace-ID).
+func WithForwardHeaders(headers ...string) Option {
+	return func(m *Manager) {
+		m.forwardHeaders = append(m.forwardHeaders, headers...)
+	}
+}
 
 // Ensure interface compliance.
 var _ atlas.Pillar = (*Manager)(nil)
@@ -67,5 +76,5 @@ func (m *Manager) Stop(_ context.Context) error {
 
 // Middleware returns the ForwardHeaders middleware for automatic header propagation.
 func (m *Manager) Middleware() []gin.HandlerFunc {
-	return []gin.HandlerFunc{ForwardHeaders()}
+	return []gin.HandlerFunc{ForwardHeaders(m.forwardHeaders...)}
 }

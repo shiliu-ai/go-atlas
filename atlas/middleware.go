@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -20,20 +21,41 @@ import (
 
 // --- Middleware setup ---
 
-// setupMiddleware assembles 3 layers:
-//  1. Core defaults (Recovery, RequestID, I18n, Logging, CORS, RateLimit if configured)
-//  2. Pillar middleware (from MiddlewareProvider interface)
-//  3. User custom middleware (WithMiddleware)
+// setupMiddleware assembles the global Gin middleware stack:
+//  1. Recovery (outermost — catches panics from every layer below)
+//  2. Early Pillar middleware (PreMiddlewareProvider, e.g. telemetry/otelgin,
+//     so downstream RequestID, Logging, CORS, and RateLimit all execute inside
+//     the active trace span and are captured by HTTP RED metrics)
+//  3. Core defaults (RequestID, I18n, Logging, CORS, RateLimit if configured)
+//  4. Standard Pillar middleware (MiddlewareProvider, e.g. serviceclient)
+//  5. User custom middleware (WithMiddleware)
 func (a *Atlas) setupMiddleware() {
 	if !a.skipDefaultMW {
-		mw := a.coreMiddleware()
-		a.srv.engine.Use(mw...)
+		a.srv.engine.Use(recoveryMiddleware(a.logger))
 	}
 
-	// Pillar middleware.
+	// Early Pillar middleware (runs after Recovery, before Logging/CORS/RateLimit).
 	for _, p := range a.registry.Pillars() {
+		if pmp, ok := p.(PreMiddlewareProvider); ok {
+			if mw := pmp.PreMiddleware(); len(mw) > 0 {
+				a.srv.engine.Use(mw...)
+			}
+		}
+	}
+
+	if !a.skipDefaultMW {
+		a.srv.engine.Use(a.coreMiddleware()...)
+	}
+
+	// Standard Pillar middleware (skip Pillars already mounted via PreMiddlewareProvider).
+	for _, p := range a.registry.Pillars() {
+		if _, isPre := p.(PreMiddlewareProvider); isPre {
+			continue
+		}
 		if mp, ok := p.(MiddlewareProvider); ok {
-			a.srv.engine.Use(mp.Middleware()...)
+			if mw := mp.Middleware(); len(mw) > 0 {
+				a.srv.engine.Use(mw...)
+			}
 		}
 	}
 
@@ -43,21 +65,18 @@ func (a *Atlas) setupMiddleware() {
 	}
 }
 
-// coreMiddleware returns the default middleware chain.
+// coreMiddleware returns the default middleware chain after Recovery and early
+// Pillar middleware.
 func (a *Atlas) coreMiddleware() []gin.HandlerFunc {
 	mw := []gin.HandlerFunc{
-		recoveryMiddleware(a.logger),
 		requestIDMiddleware(),
 		i18n.Middleware(a.i18nBundle),
 		loggingMiddleware(a.logger),
 	}
 
-	// CORS: use config if provided, otherwise use defaults.
-	corsConfig := a.coreCfg.Middleware.CORS
-	if len(corsConfig.AllowOrigins) == 0 {
-		corsConfig = defaultCORSConfig()
-	}
-	mw = append(mw, corsMiddleware(corsConfig))
+	// CORS: normalize with defaults and validate against unsafe wildcard+credentials.
+	corsCfg := normalizeCORSConfig(a.coreCfg.Middleware.CORS)
+	mw = append(mw, corsMiddleware(corsCfg))
 
 	// Rate limit: prefer an injected limiter (e.g. distributed Redis), else
 	// fall back to the local in-memory limiter when configured.
@@ -123,6 +142,32 @@ var sensitiveQueryParams = map[string]bool{
 	"code":         true,
 }
 
+// redactRawQuery redacts values of sensitive query parameters (case-insensitively)
+// from a URL raw query string. If no sensitive parameters are present, raw is
+// returned unchanged.
+func redactRawQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		// Unparseable query strings could still contain credentials; never echo
+		// them verbatim into logs.
+		return "[REDACTED_INVALID_QUERY]"
+	}
+	redacted := false
+	for k := range q {
+		if sensitiveQueryParams[strings.ToLower(k)] {
+			q.Set(k, "[REDACTED]")
+			redacted = true
+		}
+	}
+	if !redacted {
+		return raw
+	}
+	return q.Encode()
+}
+
 // redactedRequestDump dumps a request (headers only, no body) for panic logging
 // with sensitive headers and query parameters redacted. It clones the request so
 // the original is untouched. Returns "" for a nil request or on dump error.
@@ -139,16 +184,9 @@ func redactedRequestDump(r *http.Request) string {
 	// r.Clone deep-copies the URL, so mutating the query here can't affect the
 	// live request.
 	if safe.URL != nil && safe.URL.RawQuery != "" {
-		q := safe.URL.Query()
-		redacted := false
-		for k := range q {
-			if sensitiveQueryParams[strings.ToLower(k)] {
-				q.Set(k, "[REDACTED]")
-				redacted = true
-			}
-		}
-		if redacted {
-			safe.URL.RawQuery = q.Encode()
+		redactedQuery := redactRawQuery(safe.URL.RawQuery)
+		if redactedQuery != safe.URL.RawQuery {
+			safe.URL.RawQuery = redactedQuery
 			// DumpRequest renders the request line from RequestURI when set (it is
 			// on server-side requests), so rebuild it from the redacted URL.
 			safe.RequestURI = safe.URL.RequestURI()
@@ -225,7 +263,7 @@ func loggingMiddleware(logger log.Logger) gin.HandlerFunc {
 		c.Next()
 
 		if raw != "" {
-			path = path + "?" + raw
+			path = path + "?" + redactRawQuery(raw)
 		}
 
 		latency := time.Since(start)
@@ -255,56 +293,135 @@ func loggingMiddleware(logger log.Logger) gin.HandlerFunc {
 
 // corsConfig holds CORS configuration.
 type corsConfig struct {
-	AllowOrigins []string `mapstructure:"allow_origins"`
-	AllowMethods []string `mapstructure:"allow_methods"`
-	AllowHeaders []string `mapstructure:"allow_headers"`
-	MaxAge       int      `mapstructure:"max_age"`
+	AllowOrigins     []string `mapstructure:"allow_origins"`
+	AllowMethods     []string `mapstructure:"allow_methods"`
+	AllowHeaders     []string `mapstructure:"allow_headers"`
+	ExposeHeaders    []string `mapstructure:"expose_headers"`
+	AllowCredentials bool     `mapstructure:"allow_credentials"`
+	MaxAge           int      `mapstructure:"max_age"`
 }
 
 // defaultCORSConfig returns a permissive CORS config for development.
+// AllowCredentials is false by default; combining "*" with credentials is
+// forbidden by the Fetch standard and rejected at startup.
 func defaultCORSConfig() corsConfig {
 	return corsConfig{
-		AllowOrigins: []string{"*"},
-		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
-		AllowHeaders: []string{"Origin", "Content-Type", "Authorization", "X-Request-ID"},
-		MaxAge:       86400,
+		AllowOrigins:     []string{"*"},
+		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "X-Request-ID"},
+		AllowCredentials: false,
+		MaxAge:           86400,
 	}
 }
 
-// corsMiddleware returns a CORS middleware.
+// normalizeCORSConfig fills omitted fields from defaults, trims origin entries,
+// and rejects unsafe combinations (wildcard origin with allow_credentials: true)
+// at startup.
+func normalizeCORSConfig(cfg corsConfig) corsConfig {
+	def := defaultCORSConfig()
+	if len(cfg.AllowOrigins) == 0 {
+		cfg.AllowOrigins = def.AllowOrigins
+	} else {
+		trimmed := make([]string, 0, len(cfg.AllowOrigins))
+		for _, o := range cfg.AllowOrigins {
+			if o = strings.TrimSpace(o); o != "" {
+				trimmed = append(trimmed, o)
+			}
+		}
+		if len(trimmed) == 0 {
+			cfg.AllowOrigins = def.AllowOrigins
+		} else {
+			cfg.AllowOrigins = trimmed
+		}
+	}
+	if len(cfg.AllowMethods) == 0 {
+		cfg.AllowMethods = def.AllowMethods
+	}
+	if len(cfg.AllowHeaders) == 0 {
+		cfg.AllowHeaders = def.AllowHeaders
+	}
+	if cfg.MaxAge == 0 {
+		cfg.MaxAge = def.MaxAge
+	}
+	if cfg.AllowCredentials {
+		for _, o := range cfg.AllowOrigins {
+			if o == "*" {
+				panic(`atlas: invalid middleware.cors: allow_credentials cannot be true when allow_origins contains "*"`)
+			}
+		}
+	}
+	return cfg
+}
+
+// corsMiddleware returns a CORS middleware that follows the Fetch standard:
+//   - Wildcard ("*") responds with Access-Control-Allow-Origin: * and never
+//     sets Access-Control-Allow-Credentials, preventing arbitrary-origin
+//     credential reflection.
+//   - Explicit allow-listed origins always set Vary: Origin (so caches/CDNs do
+//     not mix responses across origins), echo the matched Origin, and set
+//     Access-Control-Allow-Credentials only when AllowCredentials is true.
+//   - Preflight-only headers (Allow-Methods, Allow-Headers, Max-Age) are sent
+//     only on OPTIONS preflight responses.
 func corsMiddleware(cfg corsConfig) gin.HandlerFunc {
+	allowAll := false
+	allowedOrigins := make(map[string]struct{}, len(cfg.AllowOrigins))
+	for _, o := range cfg.AllowOrigins {
+		if o == "*" {
+			allowAll = true
+		} else {
+			allowedOrigins[o] = struct{}{}
+		}
+	}
+	methodsHeader := strings.Join(cfg.AllowMethods, ",")
+	headersHeader := strings.Join(cfg.AllowHeaders, ",")
+	exposeHeader := strings.Join(cfg.ExposeHeaders, ",")
+	maxAgeHeader := ""
+	if cfg.MaxAge > 0 {
+		maxAgeHeader = strconv.Itoa(cfg.MaxAge)
+	}
+
 	return func(c *gin.Context) {
+		// Whenever responses vary by Origin (explicit allow-list), always send
+		// Vary: Origin — even for absent or disallowed origins — so shared
+		// caches never serve a non-CORS response to a later allowed origin.
+		if !allowAll {
+			c.Writer.Header().Add("Vary", "Origin")
+		}
+
 		origin := c.GetHeader("Origin")
 		if origin == "" {
 			c.Next()
 			return
 		}
 
-		allowed := false
-		for _, o := range cfg.AllowOrigins {
-			if o == "*" || o == origin {
-				allowed = true
-				break
+		if allowAll {
+			c.Header("Access-Control-Allow-Origin", "*")
+		} else {
+			if _, ok := allowedOrigins[origin]; !ok {
+				c.Next()
+				return
 			}
-		}
-		if !allowed {
-			c.Next()
-			return
-		}
-
-		c.Header("Access-Control-Allow-Origin", origin)
-		c.Header("Access-Control-Allow-Methods", strings.Join(cfg.AllowMethods, ","))
-		c.Header("Access-Control-Allow-Headers", strings.Join(cfg.AllowHeaders, ","))
-		c.Header("Access-Control-Max-Age", strconv.Itoa(cfg.MaxAge))
-		if origin != "*" {
-			c.Header("Access-Control-Allow-Credentials", "true")
+			c.Header("Access-Control-Allow-Origin", origin)
+			if cfg.AllowCredentials {
+				c.Header("Access-Control-Allow-Credentials", "true")
+			}
 		}
 
 		if c.Request.Method == http.MethodOptions {
+			c.Writer.Header().Add("Vary", "Access-Control-Request-Method")
+			c.Writer.Header().Add("Vary", "Access-Control-Request-Headers")
+			c.Header("Access-Control-Allow-Methods", methodsHeader)
+			c.Header("Access-Control-Allow-Headers", headersHeader)
+			if maxAgeHeader != "" {
+				c.Header("Access-Control-Max-Age", maxAgeHeader)
+			}
 			c.AbortWithStatus(http.StatusNoContent)
 			return
 		}
 
+		if exposeHeader != "" {
+			c.Header("Access-Control-Expose-Headers", exposeHeader)
+		}
 		c.Next()
 	}
 }
