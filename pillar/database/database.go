@@ -1,29 +1,40 @@
 package database
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
+	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
-const DefaultName = "default"
+const (
+	DefaultName          = "default"
+	defaultSlowThreshold = 200 * time.Millisecond
+)
 
 // Config holds database configuration.
 type Config struct {
-	Driver       string        `mapstructure:"driver"` // mysql, postgres
-	DSN          string        `mapstructure:"dsn"`
-	MaxOpenConns int           `mapstructure:"max_open_conns"`
-	MaxIdleConns int           `mapstructure:"max_idle_conns"`
-	MaxLifetime  time.Duration `mapstructure:"max_lifetime"`
-	ShowSQL      bool          `mapstructure:"show_sql"`
-	LogLevel     string        `mapstructure:"log_level"`
+	Driver        string        `mapstructure:"driver"` // mysql, postgres
+	DSN           string        `mapstructure:"dsn"`
+	MaxOpenConns  int           `mapstructure:"max_open_conns"`
+	MaxIdleConns  int           `mapstructure:"max_idle_conns"`
+	MaxLifetime   time.Duration `mapstructure:"max_lifetime"`
+	MaxIdleTime   time.Duration `mapstructure:"max_idle_time"`
+	SlowThreshold time.Duration `mapstructure:"slow_threshold"`
+	EagerInit     bool          `mapstructure:"eager_init"`
+	ShowSQL       bool          `mapstructure:"show_sql"`
+	LogLevel      string        `mapstructure:"log_level"`
 	// IgnoreRecordNotFoundError controls whether gorm.ErrRecordNotFound is logged
 	// at ERROR. It is a *bool so an absent config key (nil) defaults to true —
 	// record-not-found is normal First()+errors.Is control flow, not an error.
@@ -31,55 +42,24 @@ type Config struct {
 	IgnoreRecordNotFoundError *bool `mapstructure:"ignore_record_not_found_error"`
 }
 
-// Manager manages multiple named database connections with lazy initialization.
+// Manager manages multiple named database connections with lazy initialization
+// (or eager fail-fast initialization when Config.EagerInit is true).
 type Manager struct {
-	configs map[string]Config
-	logger  log.Logger
+	reg    *lazy.Registry[Config, *gorm.DB]
+	logger log.Logger
 
-	mu  sync.RWMutex
-	dbs map[string]*gorm.DB
+	metricMu  sync.Mutex
+	metricReg metric.Registration
 }
 
 // Get returns the named database connection, initializing it on first access.
 func (m *Manager) Get(name string) (*gorm.DB, error) {
-	// Fast path: already initialized.
-	m.mu.RLock()
-	if db, ok := m.dbs[name]; ok {
-		m.mu.RUnlock()
-		return db, nil
-	}
-	m.mu.RUnlock()
-
-	// Slow path: initialize.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	if db, ok := m.dbs[name]; ok {
-		return db, nil
-	}
-
-	cfg, ok := m.configs[name]
-	if !ok {
-		return nil, fmt.Errorf("database: unknown connection %q", name)
-	}
-
-	db, err := openDB(cfg, m.logger)
-	if err != nil {
-		return nil, fmt.Errorf("database: init %q: %w", name, err)
-	}
-
-	m.dbs[name] = db
-	return db, nil
+	return m.reg.Get(name)
 }
 
 // MustGet returns the named database connection or panics.
 func (m *Manager) MustGet(name string) *gorm.DB {
-	db, err := m.Get(name)
-	if err != nil {
-		panic(err)
-	}
-	return db
+	return m.reg.MustGet(name)
 }
 
 // Default returns the "default" database connection.
@@ -89,11 +69,7 @@ func (m *Manager) Default() (*gorm.DB, error) {
 
 // Names returns all configured connection names.
 func (m *Manager) Names() []string {
-	names := make([]string, 0, len(m.configs))
-	for name := range m.configs {
-		names = append(names, name)
-	}
-	return names
+	return m.reg.Names()
 }
 
 // openDB creates a new gorm.DB from config.
@@ -133,7 +109,11 @@ func openDB(cfg Config, l log.Logger) (*gorm.DB, error) {
 	if cfg.IgnoreRecordNotFoundError != nil {
 		ignoreNotFound = *cfg.IgnoreRecordNotFoundError
 	}
-	gormCfg.Logger = newGormLogger(l, lvl, 200*time.Millisecond, ignoreNotFound)
+	slowThreshold := cfg.SlowThreshold
+	if slowThreshold <= 0 {
+		slowThreshold = defaultSlowThreshold
+	}
+	gormCfg.Logger = newGormLogger(l, lvl, slowThreshold, ignoreNotFound)
 
 	db, err := gorm.Open(dialector, gormCfg)
 	if err != nil {
@@ -154,10 +134,62 @@ func openDB(cfg Config, l log.Logger) (*gorm.DB, error) {
 	if cfg.MaxLifetime > 0 {
 		sqlDB.SetConnMaxLifetime(cfg.MaxLifetime)
 	}
+	if cfg.MaxIdleTime > 0 {
+		sqlDB.SetConnMaxIdleTime(cfg.MaxIdleTime)
+	}
 
 	if err := sqlDB.Ping(); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("database: ping: %w", err)
 	}
 
 	return db, nil
+}
+
+// registerPoolMetrics registers a single set of OTel observable instruments
+// and one callback for this Manager, reporting sql.DB pool stats for every
+// initialized connection. Must be called while holding m.mu (or before use).
+func (m *Manager) registerPoolMetrics() metric.Registration {
+	meter := otel.Meter("github.com/shiliu-ai/go-atlas/pillar/database")
+	usage, err := meter.Int64ObservableUpDownCounter(
+		"db.client.connections.usage",
+		metric.WithDescription("Number of connections currently in use or idle"),
+	)
+	if err != nil {
+		return nil
+	}
+	maxOpen, err := meter.Int64ObservableGauge(
+		"db.client.connections.max",
+		metric.WithDescription("Maximum number of open connections to the database"),
+	)
+	if err != nil {
+		return nil
+	}
+	waitCount, err := meter.Int64ObservableCounter(
+		"db.client.connections.wait_count",
+		metric.WithDescription("Total number of connections waited for"),
+	)
+	if err != nil {
+		return nil
+	}
+
+	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		for name, db := range m.reg.Snapshot() {
+			sqlDB, err := db.DB()
+			if err != nil {
+				continue
+			}
+			stats := sqlDB.Stats()
+			poolAttr := attribute.String("db.pool.name", name)
+			o.ObserveInt64(usage, int64(stats.InUse), metric.WithAttributes(poolAttr, attribute.String("state", "used")))
+			o.ObserveInt64(usage, int64(stats.Idle), metric.WithAttributes(poolAttr, attribute.String("state", "idle")))
+			o.ObserveInt64(maxOpen, int64(stats.MaxOpenConnections), metric.WithAttributes(poolAttr))
+			o.ObserveInt64(waitCount, stats.WaitCount, metric.WithAttributes(poolAttr))
+		}
+		return nil
+	}, usage, maxOpen, waitCount)
+	if err != nil {
+		return nil
+	}
+	return reg
 }

@@ -3,7 +3,8 @@ package storage
 import (
 	"context"
 	"fmt"
-	"sync"
+
+	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 const DefaultName = "default"
@@ -35,43 +36,17 @@ func newStorage(ctx context.Context, cfg Config) (Storage, error) {
 
 // Manager manages multiple named storage instances with lazy initialization.
 type Manager struct {
-	configs map[string]Config
-
-	mu     sync.RWMutex
-	stores map[string]Storage
+	reg *lazy.Registry[Config, Storage]
 }
 
 // Get returns the named storage instance, initializing it on first access.
 func (m *Manager) Get(name string) (Storage, error) {
-	// Fast path: already initialized.
-	m.mu.RLock()
-	if s, ok := m.stores[name]; ok {
-		m.mu.RUnlock()
-		return s, nil
-	}
-	m.mu.RUnlock()
+	return m.reg.Get(name)
+}
 
-	// Slow path: initialize.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	if s, ok := m.stores[name]; ok {
-		return s, nil
-	}
-
-	cfg, ok := m.configs[name]
-	if !ok {
-		return nil, fmt.Errorf("storage: unknown instance %q", name)
-	}
-
-	s, err := newStorage(context.Background(), cfg)
-	if err != nil {
-		return nil, fmt.Errorf("storage: init %q: %w", name, err)
-	}
-
-	m.stores[name] = s
-	return s, nil
+// MustGet returns the named storage instance or panics on error.
+func (m *Manager) MustGet(name string) Storage {
+	return m.reg.MustGet(name)
 }
 
 // Default returns the "default" storage instance.
@@ -83,15 +58,10 @@ func (m *Manager) Default() (Storage, error) {
 // application code needs metadata (bucket, region, ...) without going through
 // the Storage interface.
 func (m *Manager) Config(name string) (Config, bool) {
-	cfg, ok := m.configs[name]
-	return cfg, ok
+	return m.reg.Config(name)
 }
 
 // Names returns all configured storage names.
 func (m *Manager) Names() []string {
-	names := make([]string, 0, len(m.configs))
-	for name := range m.configs {
-		names = append(names, name)
-	}
-	return names
+	return m.reg.Names()
 }

@@ -178,6 +178,7 @@ type JWT struct {
 	policies    *policySet
 	store       Store
 	redisClient *redis.Client
+	sharedRedis bool
 	ownedClient *redis.Client
 	loader      ClaimsLoader
 	logger      log.Logger

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/spf13/viper"
@@ -44,19 +45,34 @@ type Atlas struct {
 	// rateLimiter, if set via WithRateLimiter, replaces the default local
 	// rate limiter (e.g. a distributed Redis limiter from pillar/ratelimit).
 	rateLimiter RateLimiter
+
+	// Lightweight lifecycle hooks registered via OnStart/OnStop or WithOnStart/WithOnStop.
+	onStart []func(context.Context) error
+	onStop  []func(context.Context) error
 }
 
-// New creates and initializes an Atlas instance.
+// New creates and initializes an Atlas instance, panicking on initialization error.
+// Use NewE when you prefer explicit error handling (e.g. in tests or custom boot code).
+func New(name string, opts ...Option) *Atlas {
+	a, err := NewE(name, opts...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return a
+}
+
+// NewE creates and initializes an Atlas instance, returning an error instead of
+// panicking if configuration, server setup, Pillar Init, or middleware validation fails.
 //
 // Initialization flow:
 //  1. Create Atlas with defaults
 //  2. Apply all Options (registers Pillars and settings)
 //  3. Load config (Viper)
-//  4. Init Core (logger, server)
-//  5. Init Pillars (in registration order)
-//  6. Setup middleware (3 layers: core defaults -> pillar middleware -> user custom)
-//  7. Register health routes
-func New(name string, opts ...Option) *Atlas {
+//  4. Init Core (logger, i18n, server)
+//  5. Init Pillars (in registration order; unwinds earlier Pillars on failure)
+//  6. Setup middleware (Recovery -> PreMiddleware -> core -> Pillar -> user)
+//  7. Register health routes and Pillar routes
+func NewE(name string, opts ...Option) (*Atlas, error) {
 	a := &Atlas{
 		name:        name,
 		configName:  "config",
@@ -73,7 +89,7 @@ func New(name string, opts ...Option) *Atlas {
 	// 2. Load config.
 	v, cfg, err := loadConfig(a.configName, a.configPaths, a.envPrefix)
 	if err != nil {
-		panic(fmt.Sprintf("atlas: %v", err))
+		return nil, fmt.Errorf("atlas: %w", err)
 	}
 	a.config = v
 	a.coreCfg = cfg
@@ -92,18 +108,37 @@ func New(name string, opts ...Option) *Atlas {
 	a.initI18n()
 
 	// Init HTTP server.
-	a.srv = newServer(a.coreCfg.Server)
+	srv, err := newServerE(a.coreCfg.Server)
+	if err != nil {
+		return nil, err
+	}
+	a.srv = srv
 
-	// 4. Init Pillars (in registration order).
-	core := newCore(a.name, a.config, a.logger)
-	for _, p := range a.registry.Pillars() {
-		if err := p.Init(core); err != nil {
-			panic(fmt.Sprintf("atlas: init pillar %q: %v", p.Name(), err))
+	// 4. Init Pillars (in registration order). If a Pillar fails to initialize,
+	// unwind already-initialized Pillars in reverse order before returning so
+	// connections and background resources do not leak.
+	core := newCore(a.name, a.config, a.envPrefix, a.logger, a.registry)
+	pillars := a.registry.Pillars()
+	unwind := func(upto int) {
+		unwindCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for j := upto; j >= 0; j-- {
+			_ = pillars[j].Stop(unwindCtx)
 		}
+		cancel()
+	}
+	for i, p := range pillars {
+		if err := p.Init(core); err != nil {
+			unwind(i - 1)
+			return nil, fmt.Errorf("atlas: init pillar %q: %w", p.Name(), err)
+		}
+		a.registry.markInitialized(p.Name())
 	}
 
-	// 5. Setup middleware (3 layers).
-	a.setupMiddleware()
+	// 5. Setup middleware.
+	if err := a.setupMiddleware(); err != nil {
+		unwind(len(pillars) - 1)
+		return nil, err
+	}
 
 	// 6. Register health routes.
 	a.registerHealthRoutes()
@@ -116,7 +151,7 @@ func New(name string, opts ...Option) *Atlas {
 		}
 	}
 
-	return a
+	return a, nil
 }
 
 // Run starts all Pillar Starters, the HTTP server, and blocks until
@@ -138,19 +173,35 @@ func (a *Atlas) Route(fn func(*gin.RouterGroup)) *Atlas {
 	return a
 }
 
+// OnStart registers a lightweight background hook that launches concurrently
+// when Run starts, receiving a context cancelled on shutdown. Use this for
+// background consumers or workers that do not need a full Pillar.
+func (a *Atlas) OnStart(fn func(ctx context.Context) error) *Atlas {
+	if fn != nil {
+		a.onStart = append(a.onStart, fn)
+	}
+	return a
+}
+
+// OnStop registers a lightweight shutdown hook executed in LIFO order after
+// the HTTP server stops and before infrastructure Pillars are stopped (so
+// application cleanup can still flush to DB/Redis).
+func (a *Atlas) OnStop(fn func(ctx context.Context) error) *Atlas {
+	if fn != nil {
+		a.onStop = append(a.onStop, fn)
+	}
+	return a
+}
+
 // Engine returns the Gin engine for direct access.
 func (a *Atlas) Engine() *gin.Engine {
 	return a.srv.engine
 }
 
 // Unmarshal deserializes the config section at key into target.
-// This delegates to the underlying Viper instance.
+// Supports mapstructure squash and pure environment-variable overrides.
 func (a *Atlas) Unmarshal(key string, target any) error {
-	sub := a.config.Sub(key)
-	if sub == nil {
-		return fmt.Errorf("atlas: config section %q not found", key)
-	}
-	return sub.Unmarshal(target)
+	return unmarshalSection(a.config, a.envPrefix, key, target)
 }
 
 // Logger returns the initialized logger.

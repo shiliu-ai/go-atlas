@@ -4,26 +4,40 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
 )
+
+const defaultMaxResponseBodyBytes int64 = 10 << 20 // 10 MiB
+
+// ErrResponseTooLarge is returned when an upstream HTTP response body exceeds
+// Config.MaxResponseBodyBytes.
+var ErrResponseTooLarge = errors.New("httpclient: response body exceeds max_response_body_bytes")
 
 // Config holds HTTP client configuration.
 type Config struct {
 	Timeout    time.Duration `mapstructure:"timeout"`
 	MaxRetries int           `mapstructure:"max_retries"`
 	RetryWait  time.Duration `mapstructure:"retry_wait"`
+
+	// MaxResponseBodyBytes caps how many bytes are buffered from an upstream
+	// response body, protecting against OOM from misbehaving upstreams.
+	// Zero defaults to 10 MiB; a negative value disables the cap.
+	MaxResponseBodyBytes int64 `mapstructure:"max_response_body_bytes"`
 
 	// Connection pool tuning. Zero values fall back to sane defaults in
 	// NewClient. Defaults target a single upstream host (e.g. an internal
@@ -35,11 +49,42 @@ type Config struct {
 	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
 }
 
-// Client is an HTTP client with timeout, retry, tracing, and logging.
+type clientMetrics struct {
+	once     sync.Once
+	duration metric.Float64Histogram
+}
+
+// Client is an HTTP client with timeout, retry, tracing, metrics, and logging.
 type Client struct {
-	http   *http.Client
-	cfg    Config
-	logger log.Logger
+	http    *http.Client
+	cfg     Config
+	logger  log.Logger
+	metrics clientMetrics
+}
+
+func (c *Client) recordDuration(ctx context.Context, method, host string, statusCode int, errorType string, d time.Duration) {
+	c.metrics.once.Do(func() {
+		meter := otel.Meter("github.com/shiliu-ai/go-atlas/pillar/httpclient")
+		c.metrics.duration, _ = meter.Float64Histogram(
+			"http.client.request.duration",
+			metric.WithDescription("Duration of outbound HTTP client requests"),
+			metric.WithUnit("s"),
+		)
+	})
+	if c.metrics.duration == nil {
+		return
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String("http.request.method", method),
+		attribute.String("server.address", host),
+	}
+	if statusCode > 0 {
+		attrs = append(attrs, attribute.Int("http.response.status_code", statusCode))
+	}
+	if errorType != "" {
+		attrs = append(attrs, attribute.String("error.type", errorType))
+	}
+	c.metrics.duration.Record(ctx, d.Seconds(), metric.WithAttributes(attrs...))
 }
 
 // NewClient creates a new Client (used internally and by other pillars).
@@ -52,6 +97,9 @@ func NewClient(cfg Config, logger log.Logger) *Client {
 	}
 	if cfg.RetryWait == 0 {
 		cfg.RetryWait = 500 * time.Millisecond
+	}
+	if cfg.MaxResponseBodyBytes == 0 {
+		cfg.MaxResponseBodyBytes = defaultMaxResponseBodyBytes
 	}
 	if cfg.MaxIdleConns == 0 {
 		cfg.MaxIdleConns = 256
@@ -181,10 +229,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 
 		start := time.Now()
 		resp, err := c.http.Do(req)
-		latency := time.Since(start)
 
 		if err != nil {
+			latency := time.Since(start)
 			lastErr = err
+			c.recordDuration(ctx, req.Method, req.URL.Hostname(), 0, "transport_error", latency)
 			c.logger.Warn(ctx, "httpclient request failed",
 				log.F("method", req.Method),
 				log.F("url", req.URL.String()),
@@ -206,9 +255,21 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			break
 		}
 
-		body, err := io.ReadAll(resp.Body)
+		body, err := readBodyLimited(resp.Body, c.cfg.MaxResponseBodyBytes)
 		resp.Body.Close()
+		latency := time.Since(start)
+		errType := ""
 		if err != nil {
+			if errors.Is(err, ErrResponseTooLarge) {
+				errType = "response_too_large"
+			} else {
+				errType = "body_read_error"
+			}
+		}
+		c.recordDuration(ctx, req.Method, req.URL.Hostname(), resp.StatusCode, errType, latency)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return nil, fmt.Errorf("httpclient: read response body: %w", err)
 		}
 
@@ -237,6 +298,23 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 	span.RecordError(lastErr)
 	span.SetStatus(codes.Error, lastErr.Error())
 	return nil, fmt.Errorf("httpclient: request failed: %w", lastErr)
+}
+
+// readBodyLimited reads all bytes from r up to maxBytes. When maxBytes > 0 and
+// the stream contains more than maxBytes bytes, it returns ErrResponseTooLarge.
+// A non-positive maxBytes disables the limit.
+func readBodyLimited(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return io.ReadAll(r)
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, ErrResponseTooLarge
+	}
+	return b, nil
 }
 
 // backoffSleep sleeps with exponential backoff + jitter, respecting context cancellation.

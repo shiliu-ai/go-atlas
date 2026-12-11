@@ -128,9 +128,11 @@ type Manager struct {
 	// allocator may be pre-set via WithAllocator; otherwise it is built from
 	// config in Init.
 	allocator Allocator
-	// injectedClient is an optional shared Redis client (WithRedisClient) for the
-	// default Redis allocator, so it reuses an existing pool instead of dialing.
+	// injectedClient is an optional shared Redis client (WithRedisClient or
+	// WithSharedRedis) for the default Redis allocator, so it reuses an
+	// existing pool instead of dialing.
 	injectedClient *redis.Client
+	sharedRedis    bool
 	gen            *Generator
 
 	static   bool

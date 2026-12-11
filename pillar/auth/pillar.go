@@ -51,6 +51,23 @@ func WithRedisClient(client *redis.Client) Option {
 	return func(j *JWT) { j.redisClient = client }
 }
 
+// redisClientProvider is satisfied structurally by *cache.RedisCache (and any
+// custom Redis Pillar exposing Client()), allowing auth to reuse an already
+// initialized Redis pool without importing pillar/cache.
+type redisClientProvider interface {
+	atlas.Pillar
+	Client() *redis.Client
+}
+
+// WithSharedRedis backs sessions with the Redis client from an already
+// initialized Redis Pillar (such as cache.Pillar()), sharing its connection
+// pool instead of dialing a second one. The Redis Pillar must be registered
+// before auth.Pillar() in atlas.New(); otherwise Init returns an error.
+// Ignored when WithStore or WithRedisClient is set.
+func WithSharedRedis() Option {
+	return func(j *JWT) { j.sharedRedis = true }
+}
+
 // WithClaimsLoader registers a hook that re-reads the user's current state
 // on every refresh. Without it, the metadata captured at login rides along
 // through every rotation, so a revoked role or a disabled account keeps
@@ -78,10 +95,18 @@ func (j *JWT) Init(core *atlas.Core) error {
 	// Copying the config-derived fields one by one instead would silently
 	// leave any newly added one nil — the failure would be a panic on the
 	// first request, far from the line that caused it.
-	store, client, loader := j.store, j.redisClient, j.loader
+	store, client, sharedRedis, loader := j.store, j.redisClient, j.sharedRedis, j.loader
 	*j = *initialized
-	j.store, j.redisClient, j.loader = store, client, loader
+	j.store, j.redisClient, j.sharedRedis, j.loader = store, client, sharedRedis, loader
 	j.logger = core.Logger("auth")
+
+	if j.store == nil && j.redisClient == nil && j.sharedRedis {
+		provider, ok := atlas.TryResolve[redisClientProvider](core)
+		if !ok || provider.Client() == nil {
+			return fmt.Errorf("auth: WithSharedRedis requires a Redis pillar (e.g. cache.Pillar()) registered before auth.Pillar()")
+		}
+		j.redisClient = provider.Client()
+	}
 
 	// Precedence: an injected Store, then an injected client, then config.
 	// Say so out loud when both are present — an operator who configured

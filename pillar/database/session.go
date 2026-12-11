@@ -29,6 +29,25 @@ func NamedTxFromContext(ctx context.Context, name string) *gorm.DB {
 	return tx
 }
 
+// DB returns the active default-database transaction stored in ctx if present;
+// otherwise it returns fallback bound to ctx (fallback.WithContext(ctx)).
+// Use this in repositories to transparently participate in outer Transactions.
+func DB(ctx context.Context, fallback *gorm.DB) *gorm.DB {
+	return NamedDB(ctx, DefaultName, fallback)
+}
+
+// NamedDB returns the active transaction for name stored in ctx if present;
+// otherwise it returns fallback bound to ctx (fallback.WithContext(ctx)).
+func NamedDB(ctx context.Context, name string, fallback *gorm.DB) *gorm.DB {
+	if tx := NamedTxFromContext(ctx, name); tx != nil {
+		return tx
+	}
+	if fallback == nil {
+		return nil
+	}
+	return fallback.WithContext(ctx)
+}
+
 // Transaction runs fn within a database transaction on the default database.
 func Transaction(ctx context.Context, db *gorm.DB, fn func(ctx context.Context) error) error {
 	return NamedTransaction(ctx, DefaultName, db, fn)

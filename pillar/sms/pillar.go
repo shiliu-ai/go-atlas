@@ -3,50 +3,24 @@ package sms
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
+	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Manager manages multiple named SMS instances with lazy initialization.
 type Manager struct {
-	configs map[string]Config
-
-	mu       sync.RWMutex
-	services map[string]SMS
+	reg *lazy.Registry[Config, SMS]
 }
 
 // Get returns the named SMS instance, initializing it on first access.
 func (m *Manager) Get(name string) (SMS, error) {
-	// Fast path: already initialized.
-	m.mu.RLock()
-	if s, ok := m.services[name]; ok {
-		m.mu.RUnlock()
-		return s, nil
-	}
-	m.mu.RUnlock()
+	return m.reg.Get(name)
+}
 
-	// Slow path: initialize.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	if s, ok := m.services[name]; ok {
-		return s, nil
-	}
-
-	cfg, ok := m.configs[name]
-	if !ok {
-		return nil, fmt.Errorf("sms: unknown instance %q", name)
-	}
-
-	s, err := newSMS(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("sms: init %q: %w", name, err)
-	}
-
-	m.services[name] = s
-	return s, nil
+// MustGet returns the named SMS instance or panics on error.
+func (m *Manager) MustGet(name string) SMS {
+	return m.reg.MustGet(name)
 }
 
 // Default returns the "default" SMS instance.
@@ -56,11 +30,7 @@ func (m *Manager) Default() (SMS, error) {
 
 // Names returns all configured SMS instance names.
 func (m *Manager) Names() []string {
-	names := make([]string, 0, len(m.configs))
-	for name := range m.configs {
-		names = append(names, name)
-	}
-	return names
+	return m.reg.Names()
 }
 
 // Pillar returns an atlas.Option that registers the SMS Pillar.
@@ -93,19 +63,25 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("sms", &cfg); err != nil {
 		return fmt.Errorf("sms: %w", err)
 	}
-	m.configs = cfg
-	m.services = make(map[string]SMS, len(cfg))
+	m.reg = lazy.New("sms", cfg, func(_ string, c Config) (SMS, error) {
+		return newSMS(c)
+	})
 	return nil
 }
 
 func (m *Manager) Stop(_ context.Context) error {
+	m.reg.Reset()
 	return nil
 }
 
+// Health probes all initialized SMS instances, matching database.Manager's
+// behavior (so services that only configure named instances without "default"
+// are not falsely reported unhealthy).
 func (m *Manager) Health(ctx context.Context) error {
-	svc, err := m.Default()
-	if err != nil {
-		return fmt.Errorf("sms: health: %w", err)
+	for name, svc := range m.reg.Snapshot() {
+		if err := svc.Ping(ctx); err != nil {
+			return fmt.Errorf("sms: health %q: %w", name, err)
+		}
 	}
-	return svc.Ping(ctx)
+	return nil
 }

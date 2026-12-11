@@ -2,6 +2,7 @@ package snowflake
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,6 +46,23 @@ func WithRedisClient(client *redis.Client) Option {
 	return func(m *Manager) { m.injectedClient = client }
 }
 
+// redisClientProvider is satisfied structurally by *cache.RedisCache (and any
+// custom Redis Pillar exposing Client()), allowing snowflake to reuse an
+// already initialized Redis pool without importing pillar/cache.
+type redisClientProvider interface {
+	atlas.Pillar
+	Client() *redis.Client
+}
+
+// WithSharedRedis makes the default Redis allocator reuse the Redis client from
+// an already initialized Redis Pillar (such as cache.Pillar()), sharing its
+// connection pool instead of dialing its own. The Redis Pillar must be
+// registered before snowflake.Pillar() in atlas.New(); otherwise Init returns
+// an error. Ignored when WithAllocator or WithRedisClient is set.
+func WithSharedRedis() Option {
+	return func(m *Manager) { m.sharedRedis = true }
+}
+
 var (
 	_ atlas.Pillar        = (*Manager)(nil)
 	_ atlas.Starter       = (*Manager)(nil)
@@ -56,10 +74,24 @@ func (m *Manager) Name() string { return "snowflake" }
 func (m *Manager) Init(core *atlas.Core) error {
 	var cfg Config
 	if err := core.Unmarshal("snowflake", &cfg); err != nil {
-		return fmt.Errorf("snowflake: %w", err)
+		// When an allocator or shared Redis client is supplied in code, an absent
+		// snowflake YAML section is fine (timings have sane defaults), but a
+		// genuine decode/type error in a present section must still fail fast.
+		if !errors.Is(err, atlas.ErrConfigNotFound) || (m.allocator == nil && m.injectedClient == nil && !m.sharedRedis) {
+			return fmt.Errorf("snowflake: %w", err)
+		}
 	}
+
+	if m.allocator == nil && m.injectedClient == nil && m.sharedRedis {
+		provider, ok := atlas.TryResolve[redisClientProvider](core)
+		if !ok || provider.Client() == nil {
+			return fmt.Errorf("snowflake: WithSharedRedis requires a Redis pillar (e.g. cache.Pillar()) registered before snowflake.Pillar()")
+		}
+		m.injectedClient = provider.Client()
+	}
+
 	cfg = cfg.withDefaults()
-	if err := cfg.validate(m.allocator != nil); err != nil {
+	if err := cfg.validate(m.allocator != nil || m.injectedClient != nil); err != nil {
 		return err
 	}
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,8 +30,8 @@ func (a *Atlas) run(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 
-	// Start Pillars that implement Starter.
-	errCh := make(chan error, len(a.registry.Pillars())+1)
+	// Start Pillars that implement Starter and user OnStart hooks.
+	errCh := make(chan error, len(a.registry.Pillars())+len(a.onStart)+1)
 	for _, p := range a.registry.Pillars() {
 		if s, ok := p.(Starter); ok {
 			go func(s Starter, name string) {
@@ -56,6 +57,29 @@ func (a *Atlas) run(ctx context.Context) error {
 			}(s, p.Name())
 		}
 	}
+	var onStartWG sync.WaitGroup
+	for i, hook := range a.onStart {
+		onStartWG.Add(1)
+		go func(idx int, fn func(context.Context) error) {
+			defer onStartWG.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					a.logger.Error(runCtx, "onStart hook panic recovered",
+						log.F("hook_index", idx),
+						log.F("error", r),
+						log.F("stack", string(debug.Stack())),
+					)
+					errCh <- fmt.Errorf("atlas: onStart hook %d panicked: %v", idx, r)
+				}
+			}()
+			if err := fn(runCtx); err != nil {
+				if runCtx.Err() != nil && stderrors.Is(err, context.Canceled) {
+					return
+				}
+				errCh <- err
+			}
+		}(i, hook)
+	}
 
 	// Bind the listener in the foreground so readiness flips to ready only
 	// after the socket is actually accepting connections.
@@ -63,7 +87,7 @@ func (a *Atlas) run(ctx context.Context) error {
 	if err != nil {
 		a.logger.Error(ctx, "http server listen failed", log.F("error", err))
 		runCancel()
-		shutdownErr := a.shutdown(context.Background())
+		shutdownErr := a.shutdownWithWait(context.Background(), &onStartWG)
 		return stderrors.Join(err, shutdownErr)
 	}
 
@@ -105,14 +129,18 @@ func (a *Atlas) run(ctx context.Context) error {
 	// shutdown timeout both observe it.
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	shutdownErr := a.shutdown(shutdownCtx)
+	shutdownErr := a.shutdownWithWait(shutdownCtx, &onStartWG)
 	return stderrors.Join(runErr, shutdownErr)
 }
 
 // shutdown performs graceful shutdown: mark the instance draining (so load
-// balancers stop routing to it), stop the HTTP server, then Pillars in
-// reverse registration order, then clean up internal resources.
+// balancers stop routing to it), stop the HTTP server, run OnStop hooks, then
+// stop Pillars in reverse registration order, then clean up internal resources.
 func (a *Atlas) shutdown(ctx context.Context) error {
+	return a.shutdownWithWait(ctx, nil)
+}
+
+func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup) error {
 	a.logger.Info(ctx, "atlas shutting down", log.F("name", a.name))
 
 	// Refuse new traffic first so load balancers drain this instance via
@@ -140,13 +168,61 @@ func (a *Atlas) shutdown(ctx context.Context) error {
 		a.logger.Error(ctx, "server shutdown error", log.F("error", err))
 	}
 
+	// Bound the remaining cleanup phase (waiting for OnStart hooks, running
+	// OnStop hooks, and stopping Pillars) so a wedged hook or exporter cannot
+	// stall shutdown indefinitely.
+	cleanupTimeout := a.srv.cfg.ShutdownTimeout
+	if cleanupTimeout <= 0 {
+		cleanupTimeout = 10 * time.Second
+	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, cleanupTimeout)
+	defer cleanupCancel()
+
+	// Wait for OnStart background hooks to exit cleanly before closing
+	// infrastructure Pillars (DB, Redis, etc.) they may still be flushing to.
+	if onStartWG != nil {
+		done := make(chan struct{})
+		go func() {
+			onStartWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-cleanupCtx.Done():
+			a.logger.Warn(ctx, "onStart hooks did not exit before shutdown timeout; continuing shutdown")
+		}
+	}
+
+	// Run user OnStop hooks in reverse order while infrastructure Pillars
+	// (database, cache, etc.) are still open.
+	for i := len(a.onStop) - 1; i >= 0; i-- {
+		fn := a.onStop[i]
+		func(idx int) {
+			defer func() {
+				if r := recover(); r != nil {
+					a.logger.Error(cleanupCtx, "onStop hook panic recovered",
+						log.F("hook_index", idx),
+						log.F("error", r),
+						log.F("stack", string(debug.Stack())),
+					)
+				}
+			}()
+			if err := fn(cleanupCtx); err != nil {
+				a.logger.Error(cleanupCtx, "onStop hook error",
+					log.F("hook_index", idx),
+					log.F("error", err),
+				)
+			}
+		}(i)
+	}
+
 	// Stop Pillars in reverse order.
 	pillars := a.registry.Pillars()
 	for i := len(pillars) - 1; i >= 0; i-- {
 		p := pillars[i]
-		a.logger.Info(ctx, "stopping pillar", log.F("pillar", p.Name()))
-		if err := p.Stop(ctx); err != nil {
-			a.logger.Error(ctx, "pillar stop error",
+		a.logger.Info(cleanupCtx, "stopping pillar", log.F("pillar", p.Name()))
+		if err := p.Stop(cleanupCtx); err != nil {
+			a.logger.Error(cleanupCtx, "pillar stop error",
 				log.F("pillar", p.Name()),
 				log.F("error", err),
 			)

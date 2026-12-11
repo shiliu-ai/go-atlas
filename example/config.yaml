@@ -22,6 +22,8 @@ health:
   # false returns only the aggregate status so unauthenticated callers cannot
   # enumerate backends. Enable only on internal/authenticated endpoints.
   show_details: false
+  # Per-pillar health check timeout on /healthz (checks run concurrently).
+  # timeout: 3s
 
 log:
   level: "debug"
@@ -90,12 +92,20 @@ databases:
   #   max_open_conns: 100  # override default (50)
   #   max_idle_conns: 20   # override default (10)
   #   max_lifetime: 30m    # override default (1h)
+  #   max_idle_time: 10m
+  #   slow_threshold: 200ms
+  #   eager_init: false    # set true to fail fast on startup if DB is unreachable
   #   log_level: "warn"
 
 redis:
   addr: "127.0.0.1:6379"
   password: ""
   db: 0
+  # pool_size: 20
+  # min_idle_conns: 5
+  # dial_timeout: 5s
+  # read_timeout: 3s
+  # write_timeout: 3s
 
 storages:
   default:
@@ -186,6 +196,7 @@ httpclient:
   timeout: 5s
   max_retries: 2
   retry_wait: 1s
+  # max_response_body_bytes: 10485760  # 10 MiB default; -1 disables limit
   # Connection pool (optional; sane defaults shown). Tune when pointing many
   # concurrent requests at a single upstream host such as an internal LB domain.
   # max_idle_conns: 256

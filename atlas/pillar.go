@@ -48,10 +48,19 @@ type RouteProvider interface {
 	Routes(group *gin.RouterGroup)
 }
 
+// RateLimiterProvider is an optional interface implemented by a Pillar that
+// supplies the global HTTP RateLimiter (for example pillar/ratelimit). When
+// atlas.WithRateLimiter is not explicitly provided, Atlas uses the first
+// Pillar implementing RateLimiterProvider instead of the local in-memory store.
+type RateLimiterProvider interface {
+	RateLimiter() RateLimiter
+}
+
 // pillarRegistry holds registered Pillar instances and tracks their order.
 type pillarRegistry struct {
 	pillars     map[string]Pillar
 	pillarOrder []string
+	initialized map[string]bool
 }
 
 // newPillarRegistry creates an empty pillarRegistry.
@@ -59,7 +68,17 @@ func newPillarRegistry() *pillarRegistry {
 	return &pillarRegistry{
 		pillars:     make(map[string]Pillar),
 		pillarOrder: []string{},
+		initialized: make(map[string]bool),
 	}
+}
+
+// markInitialized records that the named Pillar has completed Init and may be
+// resolved by subsequent Pillars via TryResolve.
+func (r *pillarRegistry) markInitialized(name string) {
+	if r.initialized == nil {
+		r.initialized = make(map[string]bool)
+	}
+	r.initialized[name] = true
 }
 
 // Register adds a Pillar and tracks registration order.
@@ -97,8 +116,27 @@ func usePillar[T Pillar](r *pillarRegistry) T {
 // tryUsePillar retrieves a registered Pillar by concrete type without panicking.
 // Returns the pillar and true if found, zero value and false otherwise.
 func tryUsePillar[T Pillar](r *pillarRegistry) (T, bool) {
-	for _, p := range r.pillars {
-		if t, ok := p.(T); ok {
+	for _, name := range r.pillarOrder {
+		if t, ok := r.pillars[name].(T); ok {
+			return t, true
+		}
+	}
+	var zero T
+	return zero, false
+}
+
+// tryResolvePillar retrieves an already-initialized Pillar matching T (concrete
+// type or interface) in deterministic registration order.
+func tryResolvePillar[T Pillar](r *pillarRegistry) (T, bool) {
+	if r == nil {
+		var zero T
+		return zero, false
+	}
+	for _, name := range r.pillarOrder {
+		if !r.initialized[name] {
+			continue
+		}
+		if t, ok := r.pillars[name].(T); ok {
 			return t, true
 		}
 	}

@@ -2,8 +2,10 @@ package httpclient
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,5 +121,31 @@ func TestNewClient_TransportPoolOverrides(t *testing.T) {
 	}
 	if tr.IdleConnTimeout != 30*time.Second {
 		t.Errorf("IdleConnTimeout = %v, want 30s", tr.IdleConnTimeout)
+	}
+}
+
+func TestReadBodyLimited(t *testing.T) {
+	// Default max response body bytes is 10 MiB.
+	c := NewClient(Config{}, nil)
+	if c.cfg.MaxResponseBodyBytes != defaultMaxResponseBodyBytes {
+		t.Fatalf("default MaxResponseBodyBytes = %d, want %d", c.cfg.MaxResponseBodyBytes, defaultMaxResponseBodyBytes)
+	}
+
+	// Exact limit passes.
+	b, err := readBodyLimited(strings.NewReader("12345"), 5)
+	if err != nil || string(b) != "12345" {
+		t.Fatalf("exact limit: got (%q, %v), want (12345, nil)", b, err)
+	}
+
+	// Exceeding limit by 1 byte returns ErrResponseTooLarge.
+	_, err = readBodyLimited(strings.NewReader("123456"), 5)
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("exceeded limit: err = %v, want ErrResponseTooLarge", err)
+	}
+
+	// Negative limit disables cap.
+	b, err = readBodyLimited(strings.NewReader("1234567890"), -1)
+	if err != nil || string(b) != "1234567890" {
+		t.Fatalf("disabled cap: got (%q, %v), want (1234567890, nil)", b, err)
 	}
 }

@@ -2,9 +2,13 @@ package email
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shiliu-ai/go-atlas/atlas"
 )
 
 func TestNewSMTP_DefaultsAndValidation(t *testing.T) {
@@ -153,5 +157,32 @@ func TestSMTP_SendRespectsCancelledContext(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Send took %v on already-cancelled ctx, want immediate abort", elapsed)
+	}
+}
+
+func TestManager_HealthSucceedsWithoutDefaultInstance(t *testing.T) {
+	dir := t.TempDir()
+	yamlContent := `email:
+  verify:
+    driver: "smtp"
+    smtp:
+      host: "smtp.example.com"
+      from: "verify@example.com"
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yamlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := atlas.NewE("email-named-only", atlas.WithConfigPaths(dir), Pillar())
+	if err != nil {
+		t.Fatalf("NewE: %v", err)
+	}
+	m := Of(a)
+	// No "default" instance configured and none initialized yet: Health must not fail.
+	if err := m.Health(context.Background()); err != nil {
+		t.Fatalf("Health() failed without default instance: %v", err)
+	}
+	if _, err := m.Get("verify"); err != nil {
+		t.Fatalf("Get(verify): %v", err)
 	}
 }

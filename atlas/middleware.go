@@ -2,6 +2,7 @@ package atlas
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -29,7 +30,7 @@ import (
 //  3. Core defaults (RequestID, I18n, Logging, CORS, RateLimit if configured)
 //  4. Standard Pillar middleware (MiddlewareProvider, e.g. serviceclient)
 //  5. User custom middleware (WithMiddleware)
-func (a *Atlas) setupMiddleware() {
+func (a *Atlas) setupMiddleware() error {
 	if !a.skipDefaultMW {
 		a.srv.engine.Use(recoveryMiddleware(a.logger))
 	}
@@ -44,7 +45,11 @@ func (a *Atlas) setupMiddleware() {
 	}
 
 	if !a.skipDefaultMW {
-		a.srv.engine.Use(a.coreMiddleware()...)
+		mw, err := a.coreMiddleware()
+		if err != nil {
+			return err
+		}
+		a.srv.engine.Use(mw...)
 	}
 
 	// Standard Pillar middleware (skip Pillars already mounted via PreMiddlewareProvider).
@@ -63,11 +68,12 @@ func (a *Atlas) setupMiddleware() {
 	if len(a.extraMiddleware) > 0 {
 		a.srv.engine.Use(a.extraMiddleware...)
 	}
+	return nil
 }
 
 // coreMiddleware returns the default middleware chain after Recovery and early
 // Pillar middleware.
-func (a *Atlas) coreMiddleware() []gin.HandlerFunc {
+func (a *Atlas) coreMiddleware() ([]gin.HandlerFunc, error) {
 	mw := []gin.HandlerFunc{
 		requestIDMiddleware(),
 		i18n.Middleware(a.i18nBundle),
@@ -75,15 +81,29 @@ func (a *Atlas) coreMiddleware() []gin.HandlerFunc {
 	}
 
 	// CORS: normalize with defaults and validate against unsafe wildcard+credentials.
-	corsCfg := normalizeCORSConfig(a.coreCfg.Middleware.CORS)
+	corsCfg, err := validateCORSConfig(a.coreCfg.Middleware.CORS)
+	if err != nil {
+		return nil, err
+	}
 	mw = append(mw, corsMiddleware(corsCfg))
 
-	// Rate limit: prefer an injected limiter (e.g. distributed Redis), else
-	// fall back to the local in-memory limiter when configured.
+	// Rate limit: prefer an explicitly injected limiter (WithRateLimiter), then
+	// a RateLimiterProvider Pillar (e.g. ratelimit.Pillar()), else fall back to
+	// the local in-memory limiter when middleware.rate_limit is configured.
 	var limiter RateLimiter
 	if a.rateLimiter != nil {
 		limiter = a.rateLimiter
-	} else if a.coreCfg.Middleware.RateLimit.Rate > 0 {
+	} else {
+		for _, p := range a.registry.Pillars() {
+			if rlp, ok := p.(RateLimiterProvider); ok {
+				if rl := rlp.RateLimiter(); rl != nil {
+					limiter = rl
+					break
+				}
+			}
+		}
+	}
+	if limiter == nil && a.coreCfg.Middleware.RateLimit.Rate > 0 {
 		window := a.coreCfg.Middleware.RateLimit.Window
 		if window <= 0 {
 			// A zero window would reset the bucket every request (allow all).
@@ -106,7 +126,7 @@ func (a *Atlas) coreMiddleware() []gin.HandlerFunc {
 		mw = append(mw, rateLimitMiddleware(limiter, a.logger))
 	}
 
-	return mw
+	return mw, nil
 }
 
 // --- Recovery middleware ---
@@ -253,13 +273,15 @@ func requestIDMiddleware() gin.HandlerFunc {
 
 // --- Logging middleware ---
 
-// loggingMiddleware logs each HTTP request with duration, status, and method.
+// loggingMiddleware logs each HTTP request with duration, status, method, and
+// any error attached via response.Err / c.Error as a single consolidated entry.
 func loggingMiddleware(logger log.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
 		raw := c.Request.URL.RawQuery
 
+		response.MarkManagedLogging(c)
 		c.Next()
 
 		if raw != "" {
@@ -278,13 +300,27 @@ func loggingMiddleware(logger log.Logger) gin.HandlerFunc {
 		}
 
 		if len(c.Errors) > 0 {
-			logger.Error(c.Request.Context(), c.Errors.String(), fields...)
-		} else if status >= 500 {
-			logger.Error(c.Request.Context(), "server error", fields...)
-		} else if status >= 400 {
-			logger.Warn(c.Request.Context(), "client error", fields...)
-		} else {
-			logger.Info(c.Request.Context(), "request", fields...)
+			last := c.Errors.Last().Err
+			if ae := errors.FromError(last); ae != nil {
+				fields = append(fields, log.F("code", ae.Code()))
+			}
+			if len(c.Errors) == 1 {
+				fields = append(fields, log.F("error", last.Error()))
+			} else {
+				fields = append(fields, log.F("error", c.Errors.String()))
+			}
+		}
+
+		ctx := c.Request.Context()
+		switch {
+		case status >= 500:
+			logger.Error(ctx, "server error", fields...)
+		case status >= 400:
+			logger.Warn(ctx, "client error", fields...)
+		case len(c.Errors) > 0:
+			logger.Warn(ctx, "business error", fields...)
+		default:
+			logger.Info(ctx, "request", fields...)
 		}
 	}
 }
@@ -315,9 +351,19 @@ func defaultCORSConfig() corsConfig {
 }
 
 // normalizeCORSConfig fills omitted fields from defaults, trims origin entries,
-// and rejects unsafe combinations (wildcard origin with allow_credentials: true)
-// at startup.
+// and panics on unsafe combinations (wildcard origin with allow_credentials: true).
 func normalizeCORSConfig(cfg corsConfig) corsConfig {
+	out, err := validateCORSConfig(cfg)
+	if err != nil {
+		panic(err.Error())
+	}
+	return out
+}
+
+// validateCORSConfig fills omitted fields from defaults, trims origin entries,
+// and returns an error on unsafe combinations (wildcard origin with
+// allow_credentials: true).
+func validateCORSConfig(cfg corsConfig) (corsConfig, error) {
 	def := defaultCORSConfig()
 	if len(cfg.AllowOrigins) == 0 {
 		cfg.AllowOrigins = def.AllowOrigins
@@ -346,11 +392,11 @@ func normalizeCORSConfig(cfg corsConfig) corsConfig {
 	if cfg.AllowCredentials {
 		for _, o := range cfg.AllowOrigins {
 			if o == "*" {
-				panic(`atlas: invalid middleware.cors: allow_credentials cannot be true when allow_origins contains "*"`)
+				return corsConfig{}, fmt.Errorf(`atlas: invalid middleware.cors: allow_credentials cannot be true when allow_origins contains "*"`)
 			}
 		}
 	}
-	return cfg
+	return cfg, nil
 }
 
 // corsMiddleware returns a CORS middleware that follows the Fetch standard:

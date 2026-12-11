@@ -40,12 +40,12 @@ return 1
 
 // Config configures the Redis limiter.
 type Config struct {
-	Addr      string
-	Password  string
-	DB        int
-	Rate      int           // max requests per Window
-	Window    time.Duration // fixed window length
-	KeyPrefix string        // default "ratelimit:"
+	Addr      string        `mapstructure:"addr"`
+	Password  string        `mapstructure:"password"`
+	DB        int           `mapstructure:"db"`
+	Rate      int           `mapstructure:"rate"`       // max requests per Window
+	Window    time.Duration `mapstructure:"window"`     // fixed window length
+	KeyPrefix string        `mapstructure:"key_prefix"` // default "ratelimit:"
 }
 
 type limiterMetrics struct {
@@ -66,6 +66,8 @@ func (l *RedisLimiter) record(result string) {
 }
 
 // RedisLimiter is a distributed fixed-window RateLimiter backed by Redis.
+// It can be used standalone via Redis/NewWithClient with atlas.WithRateLimiter,
+// or registered directly as a standard Pillar via ratelimit.Pillar().
 type RedisLimiter struct {
 	client     *redis.Client
 	ownsClient bool
@@ -73,6 +75,10 @@ type RedisLimiter struct {
 	window     time.Duration
 	windowMS   string // window in ms, precomputed for the Lua ARGV
 	keyPrefix  string
+
+	// Pillar option fields (applied during Init).
+	injectedClient *redis.Client
+	sharedRedis    bool
 
 	metrics limiterMetrics
 }
@@ -87,7 +93,9 @@ func Redis(cfg Config) (*RedisLimiter, error) {
 		Password: cfg.Password,
 		DB:       cfg.DB,
 	})
-	if err := client.Ping(context.Background()).Err(); err != nil {
+	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Ping(pingCtx).Err(); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("ratelimit: redis ping: %w", err)
 	}

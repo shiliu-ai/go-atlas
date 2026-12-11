@@ -1,6 +1,7 @@
 package atlas
 
 import (
+	"context"
 	"reflect"
 
 	"github.com/gin-gonic/gin"
@@ -59,4 +60,15 @@ func WithRateLimiter(rl RateLimiter) Option {
 		}
 		a.rateLimiter = rl
 	}
+}
+
+// WithOnStart registers a lightweight background hook executed when Run starts.
+func WithOnStart(fn func(ctx context.Context) error) Option {
+	return func(a *Atlas) { a.OnStart(fn) }
+}
+
+// WithOnStop registers a lightweight shutdown hook executed in reverse order
+// after the HTTP server stops and before Pillars stop.
+func WithOnStop(fn func(ctx context.Context) error) Option {
+	return func(a *Atlas) { a.OnStop(fn) }
 }

@@ -2,6 +2,7 @@ package id
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -11,7 +12,6 @@ import (
 // ---- UUID ----
 
 // UUID returns a new random UUID v4 string.
-// Re-exported from google/uuid for convenience.
 func UUID() string {
 	// Inline implementation to avoid extra dependency in this file.
 	// Uses crypto/rand for security.
@@ -19,6 +19,64 @@ func UUID() string {
 	_, _ = rand.Read(u[:])
 	u[6] = (u[6] & 0x0f) | 0x40 // version 4
 	u[8] = (u[8] & 0x3f) | 0x80 // variant 10
+	return formatUUID(u)
+}
+
+var (
+	uuidv7Mu     sync.Mutex
+	uuidv7LastMs int64
+	uuidv7Seq    uint16
+)
+
+// UUIDv7 returns a time-ordered UUID v7 string per RFC 9562 §5.7.
+//
+// The 48-bit Unix millisecond timestamp prefix makes generated IDs roughly
+// sortable by creation time and B-tree index friendly, while a 12-bit
+// per-millisecond monotonic counter (RFC 9562 §6.2 Method 1) keeps IDs generated
+// within the same millisecond strictly ordered. Suitable for distributed
+// services without any external coordinator.
+func UUIDv7() string {
+	var u [16]byte
+	_, _ = rand.Read(u[:])
+
+	uuidv7Mu.Lock()
+	ms := time.Now().UnixMilli()
+	if ms <= uuidv7LastMs {
+		uuidv7Seq++
+		if uuidv7Seq > 0x0fff {
+			// Counter exhausted within the same millisecond: advance logical ms.
+			uuidv7LastMs++
+			uuidv7Seq = 0
+		}
+		ms = uuidv7LastMs
+	} else {
+		uuidv7LastMs = ms
+		// Seed sequence in the lower half of the 12-bit space (0..2047) so there
+		// is headroom for at least 2048 monotonic calls in the same millisecond.
+		uuidv7Seq = binary.BigEndian.Uint16(u[6:8]) & 0x07ff
+	}
+	seq := uuidv7Seq
+	uuidv7Mu.Unlock()
+
+	// 48-bit big-endian Unix timestamp in milliseconds.
+	u[0] = byte(ms >> 40)
+	u[1] = byte(ms >> 32)
+	u[2] = byte(ms >> 24)
+	u[3] = byte(ms >> 16)
+	u[4] = byte(ms >> 8)
+	u[5] = byte(ms)
+
+	// 4-bit version (7) + 12-bit monotonic rand_a.
+	u[6] = 0x70 | byte((seq>>8)&0x0f)
+	u[7] = byte(seq)
+
+	// 2-bit variant (10) + 62-bit rand_b (already filled by crypto/rand).
+	u[8] = (u[8] & 0x3f) | 0x80
+
+	return formatUUID(u)
+}
+
+func formatUUID(u [16]byte) string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
 }
@@ -193,9 +251,13 @@ func numericNextSeq() int64 {
 	}
 }
 
-// NumericID generates a unique 16-digit int64 ID that is monotonically increasing.
-// Structure: (ms since 2020-01-01)(12 digits) + sequence(4 digits) = 16 digits.
-// Uses atomic operations, safe for concurrent use.
+// NumericID generates a 16-digit int64 ID composed of milliseconds since
+// 2020-01-01 and an in-process 4-digit sequence counter.
+//
+// WARNING: Single-process only — because there is no worker ID, multiple
+// service replicas WILL collide under concurrent traffic, and >9999 calls in
+// one millisecond wrap around. For distributed services, prefer UUIDv7() or
+// pillar/snowflake instead.
 func NumericID() int64 {
 	ts := time.Now().UnixMilli() - numericEpoch
 	return ts*10000 + numericNextSeq()

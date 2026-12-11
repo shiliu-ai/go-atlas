@@ -275,3 +275,62 @@ func TestPillar_BorrowedRedisClientSurvivesInit(t *testing.T) {
 		t.Error("the Store was built on a different client than the one injected")
 	}
 }
+
+// fakeRedisPillar mimics cache.Pillar() by implementing atlas.Pillar and Client().
+type fakeRedisPillar struct {
+	client *redis.Client
+}
+
+func (f *fakeRedisPillar) Name() string                 { return "redis" }
+func (f *fakeRedisPillar) Init(_ *atlas.Core) error     { return nil }
+func (f *fakeRedisPillar) Stop(_ context.Context) error { return nil }
+func (f *fakeRedisPillar) Client() *redis.Client        { return f.client }
+
+func TestPillar_WithSharedRedisResolvesEarlierPillar(t *testing.T) {
+	// Client does not need a live server for construction; we only verify wiring
+	// and ownership semantics.
+	shared := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	defer func() { _ = shared.Close() }()
+
+	dir := t.TempDir()
+	content := "server:\n  port: 0\nlog:\n  level: error\nauth:\n  secret: \"0123456789abcdef0123456789abcdef\"\n  store:\n    key_prefix: \"atlas:shared:\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	a := atlas.New("shared-redis-test",
+		atlas.WithConfigPaths(dir),
+		func(a *atlas.Atlas) { a.Register(&fakeRedisPillar{client: shared}) },
+		Pillar(WithSharedRedis()),
+	)
+	j := Of(a)
+
+	rs, ok := j.store.(*RedisStore)
+	if !ok {
+		t.Fatalf("store = %T, want *RedisStore", j.store)
+	}
+	if rs.client != shared {
+		t.Fatal("WithSharedRedis did not bind the earlier Redis pillar's client")
+	}
+	if rs.prefix != "atlas:shared:" {
+		t.Fatalf("key prefix = %q, want atlas:shared:", rs.prefix)
+	}
+	if j.ownedClient != nil {
+		t.Fatal("shared client must not be owned by auth pillar")
+	}
+}
+
+func TestPillar_WithSharedRedisFailsWithoutPriorRedisPillar(t *testing.T) {
+	dir := t.TempDir()
+	content := "server:\n  port: 0\nlog:\n  level: error\nauth:\n  secret: \"0123456789abcdef0123456789abcdef\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic when WithSharedRedis is used without a prior Redis pillar")
+		}
+	}()
+	_ = atlas.New("missing-shared-redis", atlas.WithConfigPaths(dir), Pillar(WithSharedRedis()))
+}

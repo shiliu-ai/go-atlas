@@ -1,11 +1,15 @@
 package atlas
 
 import (
+	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+const defaultHealthCheckTimeout = 3 * time.Second
 
 // registerHealthRoutes adds /healthz, /livez, and /readyz under the
 // service base group. When server.Name is empty the routes sit at the
@@ -62,29 +66,74 @@ func (a *Atlas) readyzHandler(c *gin.Context) {
 	c.JSON(http.StatusServiceUnavailable, gin.H{"status": state.String()})
 }
 
-// checkHealth iterates registered Pillars and returns overall status plus
-// per-pillar status with latency for all HealthChecker pillars.
+// checkHealth probes all HealthChecker Pillars concurrently with a bounded
+// per-pillar timeout and returns overall status plus per-pillar results.
 func (a *Atlas) checkHealth(c *gin.Context) (string, map[string]pillarStatus) {
-	pillars := make(map[string]pillarStatus)
-	overall := "healthy"
+	type namedChecker struct {
+		name    string
+		checker HealthChecker
+	}
+	var checkers []namedChecker
 	for _, p := range a.registry.Pillars() {
 		if hc, ok := p.(HealthChecker); ok {
+			checkers = append(checkers, namedChecker{name: p.Name(), checker: hc})
+		}
+	}
+	if len(checkers) == 0 {
+		return "healthy", nil
+	}
+
+	timeout := a.coreCfg.Health.Timeout
+	if timeout <= 0 {
+		timeout = defaultHealthCheckTimeout
+	}
+
+	pillars := make(map[string]pillarStatus, len(checkers))
+	overall := "healthy"
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	parentCtx := c.Request.Context()
+
+	for _, nc := range checkers {
+		wg.Add(1)
+		go func(name string, hc HealthChecker) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(parentCtx, timeout)
+			defer cancel()
+
 			start := time.Now()
-			err := hc.Health(c.Request.Context())
+			healthy := true
+			func() {
+				defer func() {
+					if recover() != nil {
+						healthy = false
+					}
+				}()
+				if err := hc.Health(ctx); err != nil {
+					healthy = false
+				}
+			}()
 			latency := time.Since(start)
+
 			ps := pillarStatus{
 				Status:  "healthy",
 				Latency: latency.String(),
 			}
-			if err != nil {
+			if !healthy {
 				ps.Status = "unhealthy"
+			}
+
+			mu.Lock()
+			pillars[name] = ps
+			if !healthy {
 				overall = "unhealthy"
 			}
-			pillars[p.Name()] = ps
-		}
+			mu.Unlock()
+		}(nc.name, nc.checker)
 	}
-	if len(pillars) == 0 {
-		return overall, nil
-	}
+	wg.Wait()
+
 	return overall, pillars
 }

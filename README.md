@@ -255,7 +255,9 @@ middleware:
 
 All sections are optional. Pillars read their own config section during `Init()` — misconfiguration triggers a fail-fast panic at startup.
 
-Environment variables are also supported with the `APP_` prefix (configurable via `WithEnvPrefix`). Nested keys use underscores: `APP_SERVER_PORT=9090`.
+Environment variables are supported in two ways:
+- Direct overrides with the `APP_` prefix (configurable via `WithEnvPrefix`), even when a config file or section is absent: `APP_SERVER_PORT=9090`, `APP_REDIS_ADDR=127.0.0.1:6379`.
+- Braced interpolation inside YAML files: `${VAR}`, `${VAR:-default}`, and `${VAR-default}` (use `$${VAR}` for a literal `${VAR}`; bare `$VAR` tokens are left untouched so passwords and hashes are never corrupted).
 
 ## Features
 
@@ -379,10 +381,11 @@ That costs one Store round trip per request; set
 outage rejects requests by default — set `revocation_fail_open: true` to
 prefer availability instead.
 
-Already have a Redis client open? Share its pool instead of dialling a
-second one: `auth.Pillar(auth.WithRedisClient(rdb))`. Any other backing
-store — a database table, a fake in tests — goes in through
-`auth.WithStore`.
+Already have the `cache` Pillar registered or a Redis client open? Share
+its pool instead of dialling a second one: `auth.Pillar(auth.WithSharedRedis())`
+(with `cache.Pillar()` registered earlier in `atlas.New`) or
+`auth.Pillar(auth.WithRedisClient(rdb))`. Any other backing store — a
+database table, a fake in tests — goes in through `auth.WithStore`.
 
 **Who signed it, who it is for.** `iss` and `aud` each mean two different
 things depending on which side of the token you are on, so each gets two
@@ -598,7 +601,8 @@ resp, err := hc.Delete(ctx, url)
 Four strategies for different needs (standalone utilities, no Pillar needed):
 
 ```go
-id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000"
+id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000" (UUIDv4)
+id.UUIDv7()                     // "0195a3f1-7c2a-7000-8b1e-..." (RFC 9562 time-ordered)
 id.NanoID()                     // "V1StGXR8_Z5jdHi6B-myT"
 id.ShortID()                    // "0h7a8sK2x9pL3mN1"
 id.NumericID()                  // 1711929600001230001

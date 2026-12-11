@@ -39,6 +39,14 @@ type server struct {
 }
 
 func newServer(cfg serverConfig) *server {
+	s, err := newServerE(cfg)
+	if err != nil {
+		panic(err.Error())
+	}
+	return s
+}
+
+func newServerE(cfg serverConfig) (*server, error) {
 	if cfg.Port == 0 {
 		cfg.Port = 8080
 	}
@@ -68,13 +76,13 @@ func newServer(cfg serverConfig) *server {
 	// proxy so ClientIP() is the direct socket peer and cannot be spoofed via
 	// X-Forwarded-For. gin's default (trust everything) is deliberately avoided.
 	if err := engine.SetTrustedProxies(cfg.TrustedProxies); err != nil {
-		panic(fmt.Sprintf("atlas: invalid server.trusted_proxies: %v", err))
+		return nil, fmt.Errorf("atlas: invalid server.trusted_proxies: %w", err)
 	}
 
 	return &server{
 		engine: engine,
 		cfg:    cfg,
-	}
+	}, nil
 }
 
 // listen binds the server's TCP listener. A successful return means the

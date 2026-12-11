@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
+	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Pillar returns an atlas.Option that registers the storage Pillar.
@@ -36,11 +37,13 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("storages", &cfg); err != nil {
 		return fmt.Errorf("storages: %w", err)
 	}
-	m.configs = cfg
-	m.stores = make(map[string]Storage, len(cfg))
+	m.reg = lazy.New("storage", cfg, func(_ string, c Config) (Storage, error) {
+		return newStorage(context.Background(), c)
+	})
 	return nil
 }
 
 func (m *Manager) Stop(_ context.Context) error {
+	m.reg.Reset()
 	return nil
 }

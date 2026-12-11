@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
+	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Pillar returns an atlas.Option that registers the database Pillar.
@@ -39,18 +40,45 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("databases", &cfg); err != nil {
 		return fmt.Errorf("databases: %w", err)
 	}
-	m.configs = cfg
-	m.dbs = make(map[string]*gorm.DB, len(cfg))
 	m.logger = core.Logger("database")
+	m.reg = lazy.New("database", cfg, func(_ string, c Config) (*gorm.DB, error) {
+		db, err := openDB(c, m.logger)
+		if err != nil {
+			return nil, err
+		}
+		m.ensurePoolMetrics()
+		return db, nil
+	})
+
+	for name, c := range cfg {
+		if c.EagerInit {
+			if _, err := m.Get(name); err != nil {
+				_ = m.Stop(context.Background())
+				return err
+			}
+		}
+	}
 	return nil
 }
 
+func (m *Manager) ensurePoolMetrics() {
+	m.metricMu.Lock()
+	defer m.metricMu.Unlock()
+	if m.metricReg == nil {
+		m.metricReg = m.registerPoolMetrics()
+	}
+}
+
 func (m *Manager) Stop(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.metricMu.Lock()
+	if m.metricReg != nil {
+		_ = m.metricReg.Unregister()
+		m.metricReg = nil
+	}
+	m.metricMu.Unlock()
 
 	var firstErr error
-	for name, db := range m.dbs {
+	for name, db := range m.reg.Reset() {
 		sqlDB, err := db.DB()
 		if err != nil {
 			if firstErr == nil {
@@ -64,15 +92,11 @@ func (m *Manager) Stop(ctx context.Context) error {
 			}
 		}
 	}
-	m.dbs = make(map[string]*gorm.DB)
 	return firstErr
 }
 
 func (m *Manager) Health(ctx context.Context) error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	for name, db := range m.dbs {
+	for name, db := range m.reg.Snapshot() {
 		sqlDB, err := db.DB()
 		if err != nil {
 			return fmt.Errorf("database: health %q: %w", name, err)

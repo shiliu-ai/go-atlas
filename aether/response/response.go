@@ -36,8 +36,37 @@ func OK(c *gin.Context, data any) {
 	c.JSON(http.StatusOK, NewR(c, 0, msg, data))
 }
 
+const managedLoggingKey = "_atlas_managed_logging"
+
+// MarkManagedLogging marks the gin.Context as having its request error logging
+// handled by an outer access-logging middleware (e.g. Atlas's loggingMiddleware).
+// When marked, Err attaches errors via c.Error(err) and lets the middleware emit
+// a single consolidated log entry instead of logging twice per failed request.
+func MarkManagedLogging(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(managedLoggingKey, true)
+}
+
+func isManagedLogging(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(managedLoggingKey)
+	if !ok {
+		return false
+	}
+	managed, _ := v.(bool)
+	return managed
+}
+
 // Err sends an error response derived from an error.
 func Err(c *gin.Context, err error) {
+	managed := isManagedLogging(c)
+	if err != nil {
+		_ = c.Error(err)
+	}
 	if e := errors.FromError(err); e != nil {
 		msg := e.Message()
 		if key := e.MsgKey(); key != "" {
@@ -47,15 +76,19 @@ func Err(c *gin.Context, err error) {
 		if status == 0 {
 			status = codeToHTTPStatus(e.Code())
 		}
-		if status >= 500 {
-			log.Error(c.Request.Context(), "server error", log.F("code", e.Code()), log.F("error", err))
-		} else if status >= 400 {
-			log.Warn(c.Request.Context(), "client error", log.F("code", e.Code()), log.F("error", err))
+		if !managed {
+			if status >= 500 {
+				log.Error(c.Request.Context(), "server error", log.F("code", e.Code()), log.F("error", err))
+			} else if status >= 400 {
+				log.Warn(c.Request.Context(), "client error", log.F("code", e.Code()), log.F("error", err))
+			}
 		}
 		c.JSON(status, NewR(c, int(e.Code()), msg, nil))
 		return
 	}
-	log.Error(c.Request.Context(), "unhandled error", log.F("error", err))
+	if !managed {
+		log.Error(c.Request.Context(), "unhandled error", log.F("error", err))
+	}
 	msg := i18n.T(c.Request.Context(), i18n.MsgInternalError)
 	c.JSON(http.StatusInternalServerError, NewR(c, int(errors.CodeInternal), msg, nil))
 }

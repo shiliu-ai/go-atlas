@@ -255,7 +255,9 @@ middleware:
 
 所有配置项均为可选。各 Pillar 在 `Init()` 阶段读取自身配置段——配置错误会触发 panic 快速失败。
 
-环境变量同样支持，默认前缀为 `APP_`（可通过 `WithEnvPrefix` 自定义）。嵌套键使用下划线分隔：`APP_SERVER_PORT=9090`。
+环境变量支持两种方式：
+- 直接覆盖：默认前缀为 `APP_`（可通过 `WithEnvPrefix` 自定义），嵌套键使用下划线分隔，即使没有配置文件或省略了对应配置段也能生效：`APP_SERVER_PORT=9090`、`APP_REDIS_ADDR=127.0.0.1:6379`。
+- YAML 文件插值：支持 `${VAR}`、`${VAR:-default}` 和 `${VAR-default}`（使用 `$${VAR}` 输出字面 `${VAR}`；不展开裸 `$VAR`，避免密码或哈希中的 `$` 被误伤）。
 
 ## 功能模块
 
@@ -368,7 +370,8 @@ jwt.RevokeAll(ctx, userID)        // 全端下线（改密码等场景）
 可以省掉它，代价是放弃上述保证。Store 不可用时默认拒绝请求，
 设置 `revocation_fail_open: true` 可改为优先保证可用性。
 
-如果进程里已经有一个 Redis 客户端，直接复用它的连接池即可，无需再拨一条连接：
+如果已注册 `cache.Pillar()` 或进程里已有 Redis 客户端，可直接复用连接池，无需再拨一条连接：
+`auth.Pillar(auth.WithSharedRedis())`（需将 `cache.Pillar()` 注册在 `auth.Pillar()` 之前）或
 `auth.Pillar(auth.WithRedisClient(rdb))`。其他形态的存储 —— 数据库表、
 测试用的假实现 —— 通过 `auth.WithStore` 注入。
 
@@ -573,7 +576,8 @@ resp, err := hc.Delete(ctx, url)
 四种策略，适配不同场景（独立工具，无需 Pillar）：
 
 ```go
-id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000"
+id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000" (UUIDv4)
+id.UUIDv7()                     // "0195a3f1-7c2a-7000-8b1e-..." (RFC 9562 时间有序)
 id.NanoID()                     // "V1StGXR8_Z5jdHi6B-myT"
 id.ShortID()                    // "0h7a8sK2x9pL3mN1"
 id.NumericID()                  // 1711929600001230001
