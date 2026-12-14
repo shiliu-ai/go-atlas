@@ -86,6 +86,12 @@ func (e *ServiceError) Message() string {
 	}
 	return e.err.Message()
 }
+func (e *ServiceError) Details() any {
+	if e.err == nil {
+		return nil
+	}
+	return e.err.Details()
+}
 
 func (e *ServiceError) Error() string {
 	return fmt.Sprintf("serviceclient[%s] %s %s: %v", e.serviceName, e.method, e.path, e.err)
@@ -114,6 +120,15 @@ func newServiceErrorWithStatus(serviceName, method, path string, httpStatus int,
 		path:        path,
 		err:         errors.New(code, message).WithHTTPStatus(httpStatus),
 	}
+}
+
+func attachEnvelopeDetails(se *ServiceError, raw json.RawMessage) *ServiceError {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return se
+	}
+	se.err = se.err.WithDetails(json.RawMessage(trimmed))
+	return se
 }
 
 // ServiceConfig holds configuration for a single upstream service.
@@ -365,7 +380,10 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 		if err := json.Unmarshal(resp.Bytes(), &envelope); err == nil && envelope.Code != 0 && envelope.Message != "" {
 			span.SetAttributes(attribute.Int("service.business_code", envelope.Code))
 			span.SetStatus(codes.Error, envelope.Message)
-			return newServiceErrorWithStatus(c.Name(), method, path, resp.StatusCode, errors.Code(envelope.Code), envelope.Message)
+			return attachEnvelopeDetails(
+				newServiceErrorWithStatus(c.Name(), method, path, resp.StatusCode, errors.Code(envelope.Code), envelope.Message),
+				envelope.Data,
+			)
 		}
 		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateBytes(resp.Bytes(), 200))
 		span.SetStatus(codes.Error, msg)
@@ -382,7 +400,10 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 	// Non-zero business code -> upstream business error.
 	if envelope.Code != 0 {
 		span.SetStatus(codes.Error, envelope.Message)
-		return newServiceError(c.Name(), method, path, errors.Code(envelope.Code), envelope.Message)
+		return attachEnvelopeDetails(
+			newServiceError(c.Name(), method, path, errors.Code(envelope.Code), envelope.Message),
+			envelope.Data,
+		)
 	}
 
 	if result != nil && len(envelope.Data) > 0 {

@@ -99,6 +99,25 @@ func TestErr_WithHTTPStatusOverride(t *testing.T) {
 	if r.Code != int(errors.CodeBadRequest) {
 		t.Errorf("Code = %d, want %d", r.Code, errors.CodeBadRequest)
 	}
+	if r.Data != nil {
+		t.Errorf("Data = %v, want nil when error has no details", r.Data)
+	}
+}
+
+func TestErr_WithDetails(t *testing.T) {
+	e := errors.ErrBadRequest.WithDetails(map[string]any{"field": "email"})
+	w := performRequest(func(c *gin.Context) {
+		Err(c, e)
+	})
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("HTTP status = %d, want 400", w.Code)
+	}
+	r := decodeBody(t, w)
+	details, ok := r.Data.(map[string]any)
+	if !ok || details["field"] != "email" {
+		t.Fatalf("r.Data = %#v, want map[field:email]", r.Data)
+	}
 }
 
 func TestErr_UnhandledError(t *testing.T) {

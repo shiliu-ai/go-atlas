@@ -83,7 +83,7 @@ func Err(c *gin.Context, err error) {
 				log.Warn(c.Request.Context(), "client error", log.F("code", e.Code()), log.F("error", err))
 			}
 		}
-		c.JSON(status, NewR(c, int(e.Code()), msg, nil))
+		c.JSON(status, NewR(c, int(e.Code()), msg, e.Details()))
 		return
 	}
 	if !managed {

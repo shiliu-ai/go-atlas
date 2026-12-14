@@ -2,6 +2,7 @@ package serviceclient
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -272,4 +273,50 @@ func TestPillar_SharesTransportAcrossServicesAndHTTPClient(t *testing.T) {
 	if !svcA.forwardAuth || svcB.forwardAuth {
 		t.Fatalf("forwardAuth mismatch: svcA=%v svcB=%v, want true/false", svcA.forwardAuth, svcB.forwardAuth)
 	}
+}
+
+func TestDo_PropagatesErrorEnvelopeDetails(t *testing.T) {
+	t.Run("non-2xx error preserves non-null data details", func(t *testing.T) {
+		svc := &stubService{
+			name:       "account",
+			statusCode: http.StatusBadRequest,
+			body:       `{"code":400,"message":"email is invalid","data":[{"field":"email","tag":"email","message":"email is invalid"}]}`,
+		}
+		err := Post[any](context.Background(), svc, "/v1/users", nil, nil)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var se *ServiceError
+		if !errors.As(err, &se) {
+			t.Fatalf("expected *ServiceError, got %T", err)
+		}
+		raw, ok := se.Details().(json.RawMessage)
+		if !ok || !strings.Contains(string(raw), `"field":"email"`) {
+			t.Fatalf("se.Details() = %#v, want json.RawMessage with email field error", se.Details())
+		}
+		// Unwrapped *errors.Error carries the same details for response.Err.
+		ae := errors.FromError(err)
+		if ae == nil || ae.Details() == nil {
+			t.Fatalf("expected unwrapped *errors.Error to preserve Details")
+		}
+	})
+
+	t.Run("200 business error with null data leaves Details nil", func(t *testing.T) {
+		svc := &stubService{
+			name:       "account",
+			statusCode: http.StatusOK,
+			body:       `{"code":10001,"message":"quota exceeded","data":null}`,
+		}
+		err := Get[any](context.Background(), svc, "/v1/quota", nil)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var se *ServiceError
+		if !errors.As(err, &se) {
+			t.Fatalf("expected *ServiceError, got %T", err)
+		}
+		if se.Details() != nil {
+			t.Fatalf("se.Details() = %#v, want nil for null data", se.Details())
+		}
+	})
 }

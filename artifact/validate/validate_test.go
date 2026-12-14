@@ -59,6 +59,25 @@ func TestBindJSON_UsesJSONTagNamesAndLocalizes(t *testing.T) {
 		t.Fatalf("message should use json tag name 'email', got %q", r.Message)
 	}
 
+	// Structured field-level details must be attached in r.Data.
+	var typed struct {
+		Code    int          `json:"code"`
+		Message string       `json:"message"`
+		Data    []FieldError `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &typed); err != nil {
+		t.Fatalf("unmarshal typed: %v", err)
+	}
+	if len(typed.Data) != 2 {
+		t.Fatalf("field errors len = %d, want 2: %+v", len(typed.Data), typed.Data)
+	}
+	if typed.Data[0].Field != "email" || typed.Data[0].Tag != "email" {
+		t.Fatalf("first field error = %+v, want field=email tag=email", typed.Data[0])
+	}
+	if typed.Data[1].Field != "age" || typed.Data[1].Tag != "gte" {
+		t.Fatalf("second field error = %+v, want field=age tag=gte", typed.Data[1])
+	}
+
 	// Chinese locale via Accept-Language.
 	wZH := httptest.NewRecorder()
 	reqZH := httptest.NewRequest(http.MethodPost, "/users", strings.NewReader(`{}`))
@@ -105,6 +124,17 @@ func TestBindJSON_SanitizesTypeSyntaxAndEmptyBodyErrors(t *testing.T) {
 			}
 			if tc.forbidSub != "" && strings.Contains(r.Message, tc.forbidSub) {
 				t.Fatalf("message leaked internal detail %q: %q", tc.forbidSub, r.Message)
+			}
+			if tc.name == "type mismatch hides Go struct/type" {
+				var typed struct {
+					Data []FieldError `json:"data"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &typed); err != nil {
+					t.Fatalf("unmarshal typed: %v", err)
+				}
+				if len(typed.Data) != 1 || typed.Data[0].Field != "age" || typed.Data[0].Tag != "type" {
+					t.Fatalf("type error details = %+v, want single age/type FieldError", typed.Data)
+				}
 			}
 		})
 	}

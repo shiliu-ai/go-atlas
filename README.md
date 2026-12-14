@@ -124,7 +124,9 @@ type Pillar interface {
 }
 ```
 
-Pillars can optionally implement `Starter` (background goroutines), `HealthChecker` (health endpoint), or `MiddlewareProvider` (auto-injected middleware).
+Pillars can optionally implement `Starter` (background goroutines), `HealthChecker` (concurrent `/healthz` probes), `PreMiddlewareProvider` / `MiddlewareProvider` (auto-injected middleware), `RouteProvider` (extra routes like `/metrics`), or `RateLimiterProvider` (e.g. `ratelimit.Pillar()`).
+
+For explicit error handling at boot (instead of panicking) use `atlas.NewE(...)`. Lightweight background workers and shutdown hooks can be attached directly via `a.OnStart(fn)` / `a.OnStop(fn)` (or `atlas.WithOnStart` / `atlas.WithOnStop`). Pillars can share connections via `cache.Pillar()` + `WithSharedRedis()` (supported by `auth`, `snowflake`, and `ratelimit`).
 
 ## Configuration
 
@@ -479,7 +481,7 @@ the forced re-login is the whole point.
 
 ### Database
 
-GORM-based ORM with multiple named connections, lazy initialization, connection pooling, and MySQL/PostgreSQL support.
+GORM-based ORM with multiple named connections, lazy (or `eager_init`) initialization, connection pooling, MySQL/PostgreSQL support, automatic OTel client spans (parameterized SQL, capped at 4 KiB), and SQL pool metrics.
 
 ```go
 a := atlas.New("my-service", database.Pillar())
@@ -491,18 +493,26 @@ db, err := dbm.Default()
 
 // Named connection (e.g. read-only replica)
 db, err := dbm.Get("readonly")
+
+// Context-aware transaction propagation: returns the active tx in ctx or falls back to db
+txDB := database.DB(ctx, db)
+roDB := database.NamedDB(ctx, "readonly", db)
 ```
 
 ### Cache
 
-Redis client with unified cache interface and distributed locking.
+Redis client with unified cache interface (`Get` / `GetFound` / `Set` / `Del` / `Exists`), Redis 6+ ACL `username` and TLS 1.2+ support, distributed locking, automatic OTel command/pipeline spans, and connection pool metrics.
 
 ```go
-a := atlas.New("my-service", cache.Pillar())
+a := atlas.New("my-service",
+    cache.Pillar(),
+    auth.Pillar(auth.WithSharedRedis()),           // reuse cache's Redis pool
+    ratelimit.Pillar(ratelimit.WithSharedRedis()), // distributed rate limiting
+)
 
 redis := cache.Of(a)
 redis.Set(ctx, "key", "value", 5*time.Minute)
-val, err := redis.Get(ctx, "key")
+val, found, err := redis.GetFound(ctx, "key")      // distinguishes miss from empty string
 
 // Distributed lock
 l := redis.NewLock("my-lock", 10*time.Second)
@@ -554,7 +564,7 @@ err = s.Send(ctx, &sms.SendRequest{
 
 ### Inter-Service Communication
 
-Typed HTTP clients for calling other atlas-based services. Automatically unwraps the standard `R{code, message, data}` response envelope, forwards request headers (Authorization, X-Request-ID, X-Trace-ID), and supports per-service timeout/retry overrides.
+Typed HTTP clients for calling other atlas-based services. Automatically unwraps the standard `R{code, message, data}` response envelope (including non-2xx error bodies), shares a single connection pool across services, forwards request headers (`Authorization`, `X-Request-ID`, `Accept-Language`, plus custom headers via `WithForwardHeaders`; opt out per service with `forward_auth: false`), and supports per-service timeout/retry overrides.
 
 ```go
 a := atlas.New("my-service",
@@ -582,7 +592,7 @@ err := serviceclient.Post(ctx, userSvc, "/v1/users", createReq, &created)
 
 ### HTTP Client
 
-Production-ready HTTP client with retries, exponential backoff, and trace propagation.
+Production-ready HTTP client with idempotent retries, exponential backoff, RFC 9110 `Retry-After` support on `429`/`503`, response-body size cap (`max_response_body_bytes`, default 10 MiB), redacted URL logging/tracing, OTel client spans & duration metrics, and trace propagation.
 
 ```go
 a := atlas.New("my-service", httpclient.Pillar())
@@ -628,6 +638,7 @@ errors.ErrBadRequest        // 400
 // Fluent API
 errors.ErrNotFound.WithMessage("user not found")
 errors.ErrNotFound.WithMsgKey("error.user_not_found")
+errors.ErrBadRequest.WithDetails(map[string]any{"field": "email"}) // serialized to R.Data
 
 // In handlers
 response.Fail(c, errors.CodeBadRequest, "invalid email format")
@@ -637,7 +648,7 @@ response.Err(c, err)  // auto-detect *errors.Error
 
 ### Request Validation
 
-Bind and validate in one step with human-readable error messages:
+Bind and validate in one step with localized, sanitized error messages (using `json`/`form`/`uri` wire field names, never leaking Go struct internals) and structured `[]validate.FieldError` details in `R.Data`:
 
 ```go
 type CreateUserReq struct {
@@ -746,7 +757,8 @@ Atlas registers these middleware by default:
 | **I18n** | Detects locale from `Accept-Language` header |
 | **Logging** | Structured request logs with latency, status, path |
 | **CORS** | Configurable cross-origin resource sharing |
-| **Rate Limit** | Sliding window rate limiter (if configured) |
+| **Rate Limit** | Sliding window rate limiter (local or distributed via `ratelimit.Pillar()`) |
+| **Max Body Bytes** | Optional request body size cap via `server.max_body_bytes` or route-level `atlas.MaxBodyBytes(limit)` |
 
 Pillars that implement `PreMiddlewareProvider` (e.g. telemetry) wrap the core request pipeline right after Recovery so access logs carry `trace_id`/`span_id` and rejected requests are recorded in HTTP metrics. Pillars that implement `MiddlewareProvider` (e.g. serviceclient) inject their middleware between core defaults and user middleware.
 
@@ -792,7 +804,7 @@ telemetry:
     exemplars: true               # metric → trace correlation
 ```
 
-HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. Traces propagate across HTTP client calls and inter-service communication; every response includes a `trace_id` for end-to-end debugging.
+HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. End-to-end client spans and metrics also cover outbound HTTP (`httpclient` / `serviceclient`), GORM SQL queries + DB connection pools (`database`), and Redis commands/pipelines + pool stats (`cache`); every API response includes `trace_id` for end-to-end debugging.
 
 For extension points (custom Views, extra Resource attributes, shared Prometheus registry, opt-out of OTel globals) see [`pillar/telemetry/README.md`](pillar/telemetry/README.md).
 

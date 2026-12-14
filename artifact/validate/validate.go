@@ -84,6 +84,15 @@ func BindURI(c *gin.Context, dst any) bool {
 	return true
 }
 
+// FieldError describes a single request field validation failure, serialized
+// into R.Data on validation errors so clients can highlight specific form
+// fields without parsing the combined message string.
+type FieldError struct {
+	Field   string `json:"field"`
+	Tag     string `json:"tag"`
+	Message string `json:"message"`
+}
+
 func handleBindError(c *gin.Context, err error) {
 	ctx := c.Request.Context()
 
@@ -95,44 +104,58 @@ func handleBindError(c *gin.Context, err error) {
 		return
 	}
 
-	msg := formatError(c, err)
+	msg, details := formatError(c, err)
 	// Wrap the underlying bind error so server-side wide-event logs keep the
-	// full diagnostic cause while the client receives the sanitized message.
-	response.AbortErr(c, errors.Wrap(errors.CodeBadRequest, msg, err))
+	// full diagnostic cause while the client receives the sanitized message
+	// (plus structured FieldError details for validator.ValidationErrors).
+	apiErr := errors.Wrap(errors.CodeBadRequest, msg, err)
+	if len(details) > 0 {
+		apiErr = apiErr.WithDetails(details)
+	}
+	response.AbortErr(c, apiErr)
 }
 
 // formatError converts binding/validation errors into a safe, localized message
-// without leaking internal Go struct or type names to clients.
-func formatError(c *gin.Context, err error) string {
+// (and optional structured field errors) without leaking internal Go struct or
+// type names to clients.
+func formatError(c *gin.Context, err error) (string, []FieldError) {
 	ctx := c.Request.Context()
 
 	var ve validator.ValidationErrors
 	if errors.As(err, &ve) {
 		msgs := make([]string, 0, len(ve))
+		fields := make([]FieldError, 0, len(ve))
 		for _, fe := range ve {
-			msgs = append(msgs, fieldErrorMsg(c, fe))
+			m := fieldErrorMsg(c, fe)
+			msgs = append(msgs, m)
+			fields = append(fields, FieldError{
+				Field:   fe.Field(),
+				Tag:     fe.Tag(),
+				Message: m,
+			})
 		}
-		return strings.Join(msgs, "; ")
+		return strings.Join(msgs, "; "), fields
 	}
 
 	if errors.Is(err, io.EOF) {
-		return i18n.T(ctx, i18n.MsgValidateEmptyBody)
+		return i18n.T(ctx, i18n.MsgValidateEmptyBody), nil
 	}
 
 	var syntaxErr *json.SyntaxError
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntaxErr) {
-		return i18n.T(ctx, i18n.MsgValidateInvalidJSON)
+		return i18n.T(ctx, i18n.MsgValidateInvalidJSON), nil
 	}
 
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
 		if typeErr.Field != "" {
-			return i18n.T(ctx, i18n.MsgValidateInvalidType, typeErr.Field)
+			m := i18n.T(ctx, i18n.MsgValidateInvalidType, typeErr.Field)
+			return m, []FieldError{{Field: typeErr.Field, Tag: "type", Message: m}}
 		}
-		return i18n.T(ctx, i18n.MsgValidateInvalidJSON)
+		return i18n.T(ctx, i18n.MsgValidateInvalidJSON), nil
 	}
 
-	return i18n.T(ctx, i18n.MsgValidateInvalidPayload)
+	return i18n.T(ctx, i18n.MsgValidateInvalidPayload), nil
 }
 
 func fieldErrorMsg(c *gin.Context, fe validator.FieldError) string {

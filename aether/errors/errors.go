@@ -48,6 +48,7 @@ type Error struct {
 	message    string
 	msgKey     string
 	msgArgs    []any
+	details    any
 	cause      error
 }
 
@@ -88,6 +89,7 @@ func (e *Error) Message() string { return e.message }
 func (e *Error) MsgKey() string  { return e.msgKey }
 func (e *Error) MsgArgs() []any  { return e.msgArgs }
 func (e *Error) HTTPStatus() int { return e.httpStatus }
+func (e *Error) Details() any    { return e.details }
 func (e *Error) Unwrap() error   { return e.cause }
 
 // Is reports whether target matches this error by business code.
@@ -123,6 +125,16 @@ func (e *Error) WithMsgKey(key string, args ...any) *Error {
 	clone.message = ""
 	clone.msgKey = key
 	clone.msgArgs = args
+	return &clone
+}
+
+// WithDetails returns a clone attaching structured client-visible metadata
+// (for example, field-level validation errors or rate-limit quota context)
+// that the response layer serializes into R.Data. Never attach internal stack
+// traces or credentials here; wrap internal causes with Wrap/WrapT instead.
+func (e *Error) WithDetails(details any) *Error {
+	clone := *e
+	clone.details = details
 	return &clone
 }
 

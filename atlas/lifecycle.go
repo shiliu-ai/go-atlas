@@ -103,7 +103,7 @@ func (a *Atlas) run(ctx context.Context) error {
 
 	// Listener is up and Starters launched: accept traffic.
 	a.setReadiness(readinessReady)
-	a.logger.Info(ctx, "atlas ready", log.F("name", a.name))
+	a.logger.Info(ctx, "atlas ready", a.startupSummaryFields(ln.Addr().String())...)
 
 	// Wait for the first termination signal (or a component error / cancelled ctx).
 	quit := make(chan os.Signal, 1)
@@ -157,10 +157,12 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 			d = maxPreShutdownDelay
 		}
 		a.logger.Info(ctx, "pre-shutdown drain delay", log.F("delay", d.String()))
+		drainTimer := time.NewTimer(d)
 		select {
-		case <-time.After(d):
+		case <-drainTimer.C:
 		case <-ctx.Done():
 		}
+		drainTimer.Stop()
 	}
 
 	// Stop HTTP server first.
@@ -243,4 +245,28 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 
 	a.logger.Info(ctx, "atlas stopped", log.F("name", a.name))
 	return nil
+}
+
+// startupSummaryFields builds the structured fields logged once the HTTP
+// listener is bound and the service transitions to ready.
+func (a *Atlas) startupSummaryFields(addr string) []log.Field {
+	pillars := a.registry.Pillars()
+	pillarNames := make([]string, 0, len(pillars))
+	for _, p := range pillars {
+		pillarNames = append(pillarNames, p.Name())
+	}
+
+	fields := []log.Field{
+		log.F("name", a.name),
+		log.F("addr", addr),
+		log.F("mode", a.srv.cfg.Mode),
+		log.F("pillars", pillarNames),
+	}
+	if a.srv.cfg.MaxBodyBytes > 0 {
+		fields = append(fields, log.F("max_body_bytes", a.srv.cfg.MaxBodyBytes))
+	}
+	if a.coreCfg.Health.ShowDetails {
+		fields = append(fields, log.F("health_details", true))
+	}
+	return fields
 }

@@ -184,6 +184,23 @@ func TestWithMsgKey(t *testing.T) {
 	}
 }
 
+func TestWithDetails_ReturnsClone(t *testing.T) {
+	original := ErrBadRequest
+	details := map[string]int{"limit": 100}
+	modified := original.WithDetails(details)
+
+	if original.Details() != nil {
+		t.Fatalf("original.Details() = %v, want nil", original.Details())
+	}
+	got, ok := modified.Details().(map[string]int)
+	if !ok || got["limit"] != 100 {
+		t.Fatalf("modified.Details() = %#v, want map[limit:100]", modified.Details())
+	}
+	if !Is(modified, ErrBadRequest) {
+		t.Fatal("modified error should still match ErrBadRequest by code")
+	}
+}
+
 func TestFromError(t *testing.T) {
 	t.Run("nil error", func(t *testing.T) {
 		if FromError(nil) != nil {

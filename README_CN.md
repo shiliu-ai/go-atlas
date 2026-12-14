@@ -124,7 +124,9 @@ type Pillar interface {
 }
 ```
 
-Pillar 可选实现 `Starter`（后台协程）、`HealthChecker`（健康检查端点）或 `MiddlewareProvider`（自动注入中间件）。
+Pillar 可选实现 `Starter`（后台协程）、`HealthChecker`（并发 `/healthz` 探针）、`PreMiddlewareProvider` / `MiddlewareProvider`（自动注入中间件）、`RouteProvider`（注册附加路由如 `/metrics`）或 `RateLimiterProvider`（如 `ratelimit.Pillar()`）。
+
+若希望在启动阶段显式处理错误（不 panic），可使用 `atlas.NewE(...)`；轻量级后台任务与关停钩子可通过 `a.OnStart(fn)` / `a.OnStop(fn)`（或 `atlas.WithOnStart` / `atlas.WithOnStop`）挂载。需要复用 Redis 连接池的 Pillar（`auth`、`snowflake`、`ratelimit`）均可配合 `cache.Pillar()` 使用 `WithSharedRedis()`。
 
 ## 配置
 
@@ -454,7 +456,7 @@ RSA 密钥至少 2048 位（RFC 7518 §3.3），ECDSA 密钥必须落在算法�
 
 ### 数据库
 
-基于 GORM 的 ORM 层，支持多个命名连接、懒初始化、连接池管理，兼容 MySQL/PostgreSQL。
+基于 GORM 的 ORM 层，支持多个命名连接、懒初始化（或 `eager_init` 快速失败）、连接池管理，兼容 MySQL/PostgreSQL，内置自动 OTel SQL 客户端 Span（仅记录参数化 SQL 且限长 4 KiB）与连接池指标采集。
 
 ```go
 a := atlas.New("my-service", database.Pillar())
@@ -466,18 +468,26 @@ db, err := dbm.Default()
 
 // 命名连接（如只读副本）
 db, err := dbm.Get("readonly")
+
+// 事务上下文透传：优先返回 ctx 中活跃事务，否则回退到 db
+txDB := database.DB(ctx, db)
+roDB := database.NamedDB(ctx, "readonly", db)
 ```
 
 ### 缓存
 
-Redis 客户端，统一缓存接口，内置分布式锁。
+Redis 客户端，统一缓存接口（`Get` / `GetFound` / `Set` / `Del` / `Exists`），支持 Redis 6+ ACL `username` 与 TLS 1.2+，内置分布式锁、自动 OTel 命令/Pipeline 追踪与连接池指标采集。
 
 ```go
-a := atlas.New("my-service", cache.Pillar())
+a := atlas.New("my-service",
+    cache.Pillar(),
+    auth.Pillar(auth.WithSharedRedis()),           // 复用 cache 的 Redis 连接池
+    ratelimit.Pillar(ratelimit.WithSharedRedis()), // 分布式限流
+)
 
 redis := cache.Of(a)
 redis.Set(ctx, "key", "value", 5*time.Minute)
-val, err := redis.Get(ctx, "key")
+val, found, err := redis.GetFound(ctx, "key")      // 区分 key 不存在与缓存空字符串
 
 // 分布式锁
 l := redis.NewLock("my-lock", 10*time.Second)
@@ -529,7 +539,7 @@ err = s.Send(ctx, &sms.SendRequest{
 
 ### 服务间通信
 
-为调用其他 Atlas 服务提供的类型化 HTTP 客户端。自动解包标准 `R{code, message, data}` 响应信封，转发请求头（Authorization、X-Request-ID、X-Trace-ID），支持按服务配置超时/重试。
+为调用其他 Atlas 服务提供的类型化 HTTP 客户端。自动解包标准 `R{code, message, data}` 响应信封（含非 2xx 错误响应）、跨上游共享同一连接池、转发请求头（`Authorization`、`X-Request-ID`、`Accept-Language` 及 `WithForwardHeaders` 自定义头；低信任上游可设 `forward_auth: false` 禁止透传认证头），支持按服务配置超时/重试。
 
 ```go
 a := atlas.New("my-service",
@@ -557,7 +567,7 @@ err := serviceclient.Post(ctx, userSvc, "/v1/users", createReq, &created)
 
 ### HTTP 客户端
 
-生产级 HTTP 客户端，内置重试、指数退避和链路追踪传播。
+生产级 HTTP 客户端，内置幂等重试、指数退避、`429`/`503` 的 RFC 9110 `Retry-After` 遵循、响应体大小上限（`max_response_body_bytes`，默认 10 MiB）、敏感 URL 脱敏日志/追踪、OTel 客户端 Span 与耗时指标，以及链路追踪传播。
 
 ```go
 a := atlas.New("my-service", httpclient.Pillar())
@@ -603,6 +613,7 @@ errors.ErrBadRequest        // 400
 // 流式 API
 errors.ErrNotFound.WithMessage("用户不存在")
 errors.ErrNotFound.WithMsgKey("error.user_not_found")
+errors.ErrBadRequest.WithDetails(map[string]any{"field": "email"}) // 自动写入 R.Data
 
 // 在 handler 中使用
 response.Fail(c, errors.CodeBadRequest, "邮箱格式不正确")
@@ -612,7 +623,7 @@ response.Err(c, err)  // 自动识别 *errors.Error
 
 ### 请求校验
 
-一步完成绑定与校验，自动返回可读的错误信息：
+一步完成绑定与校验，返回本地化、脱敏后的可读提示（按 `json`/`form`/`uri` 标签报告字段名，不泄露 Go 结构体内部信息），并在 `R.Data` 中附带结构化 `[]validate.FieldError` 明细：
 
 ```go
 type CreateUserReq struct {
@@ -721,7 +732,8 @@ Atlas 默认注册以下中间件：
 | **I18n** | 从 `Accept-Language` 请求头检测语言环境 |
 | **Logging** | 结构化请求日志，包含耗时、状态码、路径 |
 | **CORS** | 可配置的跨域资源共享 |
-| **Rate Limit** | 滑动窗口限流器（需配置） |
+| **Rate Limit** | 滑动窗口限流器（本地内存或通过 `ratelimit.Pillar()` 接入 Redis 分布式限流） |
+| **Max Body Bytes** | 可选请求体大小上限（全局 `server.max_body_bytes` 或路由级 `atlas.MaxBodyBytes(limit)`） |
 
 实现 `PreMiddlewareProvider` 接口的 Pillar（如 telemetry）会挂载在 Recovery 之后、核心默认中间件之前，使访问日志自动携带 `trace_id`/`span_id`，且被限流/拒绝的请求也能纳入 HTTP 指标。实现 `MiddlewareProvider` 接口的 Pillar（如 serviceclient）会自动注入在核心默认中间件与用户自定义中间件之间。
 
@@ -767,7 +779,7 @@ telemetry:
     exemplars: true
 ```
 
-HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。链路信息在 HTTP 客户端调用和服务间通信中自动传播，每个响应都携带 `trace_id` 用于端到端排查。
+HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。全链路客户端追踪与指标同时覆盖出站 HTTP（`httpclient` / `serviceclient`）、GORM SQL 查询与数据库连接池（`database`）以及 Redis 命令/Pipeline 与连接池状态（`cache`），每个 API 响应都携带 `trace_id` 用于端到端排查。
 
 扩展点（自定义 View、额外 Resource 属性、共享 Prometheus registry、可选关闭 OTel 全局注册）详见 [`pillar/telemetry/README.md`](pillar/telemetry/README.md)。
 
