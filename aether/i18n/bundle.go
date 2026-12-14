@@ -52,18 +52,21 @@ func (b *Bundle) DefaultLang() language.Tag {
 	return b.defaultLang
 }
 
-// Match returns the best supported language for the given tags.
+// Match returns the best supported language tag (from the registered set) for
+// the given preferred tags. Uses the matched index rather than the raw tag
+// returned by language.Matcher.Match, because Matcher.Match synthesizes
+// regional extensions (e.g. zh-Hans-u-rg-cnzzzz for zh-CN) that would miss
+// exact map lookups against the registered tag (language.SimplifiedChinese).
 func (b *Bundle) Match(preferred ...language.Tag) language.Tag {
-	tag, _, _ := b.matcher.Match(preferred...)
-	return tag
+	_, idx, _ := b.matcher.Match(preferred...)
+	return b.supported[idx]
 }
 
 // T translates a message key by first matching the best supported language,
 // then looking up the translation. Use Translate when the language tag is
 // already matched (e.g., from middleware).
 func (b *Bundle) T(lang language.Tag, key string, args ...any) string {
-	matched, _, _ := b.matcher.Match(lang)
-	return b.Translate(matched, key, args...)
+	return b.Translate(b.Match(lang), key, args...)
 }
 
 // Translate looks up a message by an already-matched language tag.
@@ -106,8 +109,7 @@ func (b *Bundle) Lookup(lang language.Tag, key string) (msg string, found bool) 
 // best supported language, then looks up the key. Use this when lang
 // hasn't been pre-matched (e.g. a raw Accept-Language header value).
 func (b *Bundle) TLookup(lang language.Tag, key string) (msg string, found bool) {
-	matched, _, _ := b.matcher.Match(lang)
-	return b.Lookup(matched, key)
+	return b.Lookup(b.Match(lang), key)
 }
 
 func applyArgs(msg string, args []any) string {

@@ -4,12 +4,15 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/shiliu-ai/go-atlas/aether/errors"
+	"github.com/shiliu-ai/go-atlas/atlas"
 	"github.com/shiliu-ai/go-atlas/pillar/httpclient"
 )
 
@@ -162,7 +165,7 @@ func TestForwardHeaders_IncludesAcceptLanguageAndCustomHeaders(t *testing.T) {
 	var outReq *http.Request
 	engine.GET("/test", func(c *gin.Context) {
 		outReq, _ = http.NewRequestWithContext(c.Request.Context(), http.MethodGet, "http://downstream/v1/x", nil)
-		forwardHeaders(c.Request.Context(), outReq)
+		forwardHeaders(c.Request.Context(), outReq, true)
 		c.Status(http.StatusOK)
 	})
 
@@ -193,14 +196,80 @@ func TestForwardHeaders_IncludesAcceptLanguageAndCustomHeaders(t *testing.T) {
 	}
 }
 
-func TestNewClient_DefaultAndCustomHealthPath(t *testing.T) {
-	c1 := newClient("account", ServiceConfig{BaseURL: "http://account:8080"}, httpclient.Config{}, nil)
+func TestForwardHeaders_RespectsForwardAuthFalse(t *testing.T) {
+	ctx := WithHeaders(context.Background(), http.Header{
+		"Authorization":   {"Bearer sensitive-jwt"},
+		"Accept-Language": {"en-US"},
+		"X-Request-Id":    {"req-9"},
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://external/v1/data", nil)
+	forwardHeaders(ctx, req, false)
+
+	if got := req.Header.Get("Authorization"); got != "" {
+		t.Fatalf("Authorization leaked when forwardAuth=false: %q", got)
+	}
+	if got := req.Header.Get("Accept-Language"); got != "en-US" {
+		t.Fatalf("Accept-Language = %q, want en-US", got)
+	}
+	if got := req.Header.Get("X-Request-ID"); got != "req-9" {
+		t.Fatalf("X-Request-ID = %q, want req-9", got)
+	}
+}
+
+func TestNewClient_DefaultAndCustomHealthPathAndForwardAuth(t *testing.T) {
+	c1 := newClient("account", ServiceConfig{BaseURL: "http://account:8080"}, httpclient.Config{}, nil, nil)
 	if c1.healthPath != "/healthz" {
 		t.Fatalf("default healthPath = %q, want /healthz", c1.healthPath)
 	}
+	if !c1.forwardAuth {
+		t.Fatal("default forwardAuth = false, want true")
+	}
 
-	c2 := newClient("legacy", ServiceConfig{BaseURL: "http://legacy:8080", HealthPath: "/health"}, httpclient.Config{}, nil)
+	disableAuth := false
+	c2 := newClient("legacy", ServiceConfig{
+		BaseURL:     "http://legacy:8080",
+		HealthPath:  "/health",
+		ForwardAuth: &disableAuth,
+	}, httpclient.Config{}, nil, nil)
 	if c2.healthPath != "/health" {
 		t.Fatalf("custom healthPath = %q, want /health", c2.healthPath)
+	}
+	if c2.forwardAuth {
+		t.Fatal("explicit forward_auth=false was not honoured")
+	}
+}
+
+func TestPillar_SharesTransportAcrossServicesAndHTTPClient(t *testing.T) {
+	dir := t.TempDir()
+	yamlContent := `services:
+  svc-a:
+    base_url: "http://svc-a:8080"
+  svc-b:
+    base_url: "http://svc-b:8080"
+    forward_auth: false
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yamlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := atlas.NewE("svc-transport-test",
+		atlas.WithConfigPaths(dir),
+		httpclient.Pillar(),
+		Pillar(),
+	)
+	if err != nil {
+		t.Fatalf("NewE: %v", err)
+	}
+
+	hc := httpclient.Of(a)
+	mgr := Of(a)
+	svcA := mgr.MustGet("svc-a")
+	svcB := mgr.MustGet("svc-b")
+
+	if svcA.http.Transport() != hc.Transport() || svcB.http.Transport() != hc.Transport() {
+		t.Fatal("serviceclient clients did not share httpclient Pillar's Transport")
+	}
+	if !svcA.forwardAuth || svcB.forwardAuth {
+		t.Fatalf("forwardAuth mismatch: svcA=%v svcB=%v, want true/false", svcA.forwardAuth, svcB.forwardAuth)
 	}
 }

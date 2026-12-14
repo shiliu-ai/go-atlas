@@ -87,8 +87,16 @@ func (c *Client) recordDuration(ctx context.Context, method, host string, status
 	c.metrics.duration.Record(ctx, d.Seconds(), metric.WithAttributes(attrs...))
 }
 
-// NewClient creates a new Client (used internally and by other pillars).
+// NewClient creates a new Client with its own tuned http.Transport.
 func NewClient(cfg Config, logger log.Logger) *Client {
+	return NewClientWithTransport(cfg, nil, logger)
+}
+
+// NewClientWithTransport creates a new Client sharing the supplied RoundTripper
+// (for example, so multiple serviceclient.Clients share one connection pool
+// while keeping independent timeouts and retry policies). If transport is nil,
+// a new tuned *http.Transport is created from cfg.
+func NewClientWithTransport(cfg Config, transport http.RoundTripper, logger log.Logger) *Client {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 10 * time.Second
 	}
@@ -115,19 +123,21 @@ func NewClient(cfg Config, logger log.Logger) *Client {
 		logger = log.Global()
 	}
 
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          cfg.MaxIdleConns,
-		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
-		MaxConnsPerHost:       cfg.MaxConnsPerHost,
-		IdleConnTimeout:       cfg.IdleConnTimeout,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          cfg.MaxIdleConns,
+			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+			MaxConnsPerHost:       cfg.MaxConnsPerHost,
+			IdleConnTimeout:       cfg.IdleConnTimeout,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
 
 	return &Client{
@@ -135,6 +145,15 @@ func NewClient(cfg Config, logger log.Logger) *Client {
 		cfg:    cfg,
 		logger: logger,
 	}
+}
+
+// Transport returns the underlying http.RoundTripper so sibling Pillars (such
+// as serviceclient) can reuse this client's connection pool.
+func (c *Client) Transport() http.RoundTripper {
+	if c == nil || c.http == nil {
+		return nil
+	}
+	return c.http.Transport
 }
 
 // Response wraps http.Response with convenient helpers.

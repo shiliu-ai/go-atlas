@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 // RedisConfig holds Redis connection configuration.
 type RedisConfig struct {
 	Addr         string        `mapstructure:"addr"`
+	Username     string        `mapstructure:"username"`
 	Password     string        `mapstructure:"password"`
 	DB           int           `mapstructure:"db"`
+	TLS          bool          `mapstructure:"tls"`
 	PoolSize     int           `mapstructure:"pool_size"`
 	MinIdleConns int           `mapstructure:"min_idle_conns"`
 	DialTimeout  time.Duration `mapstructure:"dial_timeout"`
@@ -25,10 +28,10 @@ type RedisCache struct {
 	client *redis.Client
 }
 
-// newRedis creates a new RedisCache.
-func newRedis(cfg RedisConfig) (*RedisCache, error) {
+func buildRedisOptions(cfg RedisConfig) *redis.Options {
 	opts := &redis.Options{
 		Addr:         cfg.Addr,
+		Username:     cfg.Username,
 		Password:     cfg.Password,
 		DB:           cfg.DB,
 		PoolSize:     cfg.PoolSize,
@@ -37,7 +40,15 @@ func newRedis(cfg RedisConfig) (*RedisCache, error) {
 		ReadTimeout:  cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout,
 	}
-	client := redis.NewClient(opts)
+	if cfg.TLS {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return opts
+}
+
+// newRedis creates a new RedisCache.
+func newRedis(cfg RedisConfig) (*RedisCache, error) {
+	client := redis.NewClient(buildRedisOptions(cfg))
 
 	pingTimeout := cfg.DialTimeout
 	if pingTimeout <= 0 {

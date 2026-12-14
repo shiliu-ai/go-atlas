@@ -136,3 +136,21 @@ func TestGlobal_TLookup_UsesContextLocale(t *testing.T) {
 		t.Errorf("msg = %q, want Japanese", msg)
 	}
 }
+
+func TestBundle_Match_RegionalTagResolvesToRegisteredKey(t *testing.T) {
+	b := NewBundle(language.English)
+	RegisterDefaults(b)
+
+	// Real browsers send "zh-CN", which x/text/language matches to
+	// language.SimplifiedChinese with a synthetic -u-rg-cnzzzz extension.
+	// Match and TLookup must return/use the registered key so Chinese
+	// translations actually hit instead of falling back to English.
+	zhCN := language.MustParse("zh-CN")
+	if got := b.Match(zhCN); got != language.SimplifiedChinese {
+		t.Fatalf("Match(zh-CN) = %v, want %v", got, language.SimplifiedChinese)
+	}
+	msg, found := b.TLookup(zhCN, MsgOK)
+	if !found || msg != "成功" {
+		t.Fatalf("TLookup(zh-CN, MsgOK) = (%q, %v), want (\"成功\", true)", msg, found)
+	}
+}

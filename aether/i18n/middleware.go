@@ -14,7 +14,8 @@ import (
 func Middleware(b *Bundle) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		lang := detectLanguage(c, b)
-		ctx := WithLocale(c.Request.Context(), lang)
+		ctx := WithBundle(c.Request.Context(), b)
+		ctx = WithLocale(ctx, lang)
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()
 	}

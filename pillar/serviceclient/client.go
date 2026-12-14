@@ -125,6 +125,10 @@ type ServiceConfig struct {
 	// HealthPath overrides the path probed by Client.Ping. Defaults to "/healthz"
 	// to match Atlas's built-in health endpoint.
 	HealthPath string `mapstructure:"health_path"`
+	// ForwardAuth controls whether the incoming Authorization header captured by
+	// ForwardHeaders is propagated to this service. Nil defaults to true; set to
+	// false for lower-trust or external upstreams to prevent JWT leakage.
+	ForwardAuth *bool `mapstructure:"forward_auth"`
 }
 
 // RequestOption configures a single outgoing request.
@@ -193,18 +197,19 @@ func WithRawBody(reader io.Reader, contentType string) RequestOption {
 // Client is an HTTP client bound to a specific upstream service.
 // It implements the Service interface.
 type Client struct {
-	name       string
-	baseURL    string
-	healthPath string
-	http       *httpclient.Client
-	logger     log.Logger
+	name        string
+	baseURL     string
+	healthPath  string
+	forwardAuth bool
+	http        *httpclient.Client
+	logger      log.Logger
 }
 
 // compile-time interface check
 var _ Service = (*Client)(nil)
 
-// newClient creates a Client for the given service.
-func newClient(name string, cfg ServiceConfig, defaults httpclient.Config, logger log.Logger) *Client {
+// newClient creates a Client for the given service, optionally sharing transport.
+func newClient(name string, cfg ServiceConfig, defaults httpclient.Config, transport http.RoundTripper, logger log.Logger) *Client {
 	// Merge per-service overrides with global defaults.
 	hcfg := defaults
 	if cfg.Timeout > 0 {
@@ -222,12 +227,18 @@ func newClient(name string, cfg ServiceConfig, defaults httpclient.Config, logge
 		healthPath = "/healthz"
 	}
 
+	forwardAuth := true
+	if cfg.ForwardAuth != nil {
+		forwardAuth = *cfg.ForwardAuth
+	}
+
 	return &Client{
-		name:       name,
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
-		healthPath: healthPath,
-		http:       httpclient.NewClient(hcfg, logger),
-		logger:     logger,
+		name:        name,
+		baseURL:     strings.TrimRight(cfg.BaseURL, "/"),
+		healthPath:  healthPath,
+		forwardAuth: forwardAuth,
+		http:        httpclient.NewClientWithTransport(hcfg, transport, logger),
+		logger:      logger,
 	}
 }
 
@@ -293,8 +304,9 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, body any, opts 
 		}
 	}
 
-	// Forward headers from context (Authorization, X-Request-ID, X-Trace-ID, etc.)
-	forwardHeaders(ctx, req)
+	// Forward headers from context (Authorization when forwardAuth is enabled,
+	// Accept-Language, X-Request-ID, X-Trace-ID, and any configured extras).
+	forwardHeaders(ctx, req, c.forwardAuth)
 
 	// Apply per-request extra headers (after forwarding, so they can override).
 	for key, vals := range rcfg.headers {

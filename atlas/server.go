@@ -29,6 +29,12 @@ type serverConfig struct {
 	// no proxy is trusted and ClientIP() is the direct socket peer — so clients
 	// cannot spoof their IP (and rate limiting) via X-Forwarded-For.
 	TrustedProxies []string `mapstructure:"trusted_proxies"`
+	// MaxBodyBytes, if > 0, caps the maximum allowed HTTP request body size
+	// globally (via http.MaxBytesReader and an early Content-Length check),
+	// returning 413 Payload Too Large when exceeded. Default 0 disables the
+	// global cap; use atlas.MaxBodyBytes(n) for per-group limits (e.g. strict
+	// JSON routes vs. large file uploads).
+	MaxBodyBytes int64 `mapstructure:"max_body_bytes"`
 }
 
 // server is an internal HTTP server wrapping Gin.

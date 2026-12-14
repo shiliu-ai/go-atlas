@@ -59,13 +59,18 @@ func WithHeaders(ctx context.Context, headers http.Header) context.Context {
 }
 
 // forwardHeaders copies stored headers from context into the outgoing request.
-// Uses Add instead of Set to preserve multi-value headers.
-func forwardHeaders(ctx context.Context, req *http.Request) {
+// Uses Add instead of Set to preserve multi-value headers. When forwardAuth is
+// false, Authorization is withheld to avoid leaking credentials to lower-trust
+// upstreams.
+func forwardHeaders(ctx context.Context, req *http.Request, forwardAuth bool) {
 	stored, ok := ctx.Value(headersKey).(http.Header)
 	if !ok {
 		return
 	}
 	for key, vals := range stored {
+		if !forwardAuth && http.CanonicalHeaderKey(key) == "Authorization" {
+			continue
+		}
 		for _, v := range vals {
 			req.Header.Add(key, v)
 		}

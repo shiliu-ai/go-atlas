@@ -40,7 +40,10 @@ func T(ctx context.Context, key string, args ...any) string {
 //
 // Use this to alert on missing translations without parsing T's return value.
 func TLookup(ctx context.Context, key string) (msg string, found bool) {
-	b := Global()
+	b := BundleFromContext(ctx)
+	if b == nil {
+		b = Global()
+	}
 	if b == nil {
 		// No bundle configured; try built-in English messages.
 		if m, ok := MessagesEN[key]; ok {

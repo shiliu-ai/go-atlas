@@ -3,6 +3,7 @@ package atlas
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -381,5 +382,47 @@ func TestRun_ParentContextCancelIgnoresStarterContextCanceled(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("run() did not exit after parent ctx cancellation")
+	}
+}
+
+func TestMaxBodyBytesMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(MaxBodyBytes(10))
+	engine.POST("/echo", func(c *gin.Context) {
+		b, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				c.Status(http.StatusRequestEntityTooLarge)
+				return
+			}
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		c.String(http.StatusOK, string(b))
+	})
+
+	// Within limit passes.
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader("1234567890")))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("within limit status = %d, want 200", w1.Code)
+	}
+
+	// Known ContentLength > limit is rejected immediately with 413.
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader("12345678901")))
+	if w2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("exceeded ContentLength status = %d, want 413", w2.Code)
+	}
+
+	// Unknown ContentLength (chunked, -1) is still enforced via http.MaxBytesReader.
+	w3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/echo", io.NopCloser(strings.NewReader("12345678901")))
+	req3.ContentLength = -1
+	engine.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked exceeded status = %d, want 413", w3.Code)
 	}
 }

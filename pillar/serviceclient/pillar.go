@@ -3,6 +3,7 @@ package serviceclient
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 
@@ -60,12 +61,23 @@ func (m *Manager) Init(core *atlas.Core) error {
 		logger = log.Global()
 	}
 
+	// Share one HTTP Transport across all downstream service clients: reuse the
+	// httpclient Pillar's pool when registered earlier, otherwise create a single
+	// shared pool from the httpclient defaults.
+	var sharedTransport http.RoundTripper
+	if hc, ok := atlas.TryResolve[*httpclient.Client](core); ok && hc != nil {
+		sharedTransport = hc.Transport()
+	}
+	if sharedTransport == nil {
+		sharedTransport = httpclient.NewClient(defaults, logger).Transport()
+	}
+
 	m.clients = make(map[string]*Client, len(services))
 	m.defaults = defaults
 	m.logger = logger
 
 	for name, cfg := range services {
-		m.clients[name] = newClient(name, cfg, defaults, logger)
+		m.clients[name] = newClient(name, cfg, defaults, sharedTransport, logger)
 	}
 	return nil
 }
