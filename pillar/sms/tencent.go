@@ -34,7 +34,7 @@ func NewTencent(cfg TencentConfig) (*TencentSMS, error) {
 }
 
 func (t *TencentSMS) Send(ctx context.Context, req *SendRequest) error {
-	if req.Phone == "" {
+	if req == nil || req.Phone == "" {
 		return ErrInvalidPhone
 	}
 

@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,11 +21,16 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
+	"github.com/shiliu-ai/go-atlas/internal/redact"
 )
 
-const defaultMaxResponseBodyBytes int64 = 10 << 20 // 10 MiB
+const (
+	defaultMaxResponseBodyBytes int64         = 10 << 20 // 10 MiB
+	defaultMaxRetryAfter        time.Duration = 30 * time.Second
+)
 
 // ErrResponseTooLarge is returned when an upstream HTTP response body exceeds
 // Config.MaxResponseBodyBytes.
@@ -204,13 +212,21 @@ var idempotentMethods = map[string]bool{
 // after the request reached the server, so re-sending risks duplicate side
 // effects (e.g. double charge).
 func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
-	tracer := otel.Tracer("httpclient")
-	ctx, span := tracer.Start(ctx, fmt.Sprintf("HTTP %s %s", req.Method, req.URL.Path))
+	if req == nil || req.URL == nil {
+		return nil, errors.New("httpclient: nil request or URL")
+	}
+	safeURL := redact.URL(req.URL)
+
+	tracer := otel.Tracer("github.com/shiliu-ai/go-atlas/pillar/httpclient")
+	ctx, span := tracer.Start(ctx, "HTTP "+req.Method,
+		trace.WithSpanKind(trace.SpanKindClient),
+	)
 	defer span.End()
 
 	span.SetAttributes(
-		attribute.String("http.method", req.Method),
-		attribute.String("http.url", req.URL.String()),
+		attribute.String("http.request.method", req.Method),
+		attribute.String("url.full", safeURL),
+		attribute.String("server.address", req.URL.Hostname()),
 	)
 
 	// Inject trace context into outgoing request headers.
@@ -224,6 +240,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 		bodyBytes, err = io.ReadAll(req.Body)
 		if err != nil {
 			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return nil, fmt.Errorf("httpclient: read request body: %w", err)
 		}
 		req.Body.Close()
@@ -255,7 +272,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			c.recordDuration(ctx, req.Method, req.URL.Hostname(), 0, "transport_error", latency)
 			c.logger.Warn(ctx, "httpclient request failed",
 				log.F("method", req.Method),
-				log.F("url", req.URL.String()),
+				log.F("url", safeURL),
 				log.F("attempt", i+1),
 				log.F("error", err),
 			)
@@ -266,6 +283,8 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			// the same rule as the status-code retry path below.
 			if canRetry && i < attempts-1 {
 				if waitErr := backoffSleep(ctx, c.cfg.RetryWait, i); waitErr != nil {
+					span.RecordError(waitErr)
+					span.SetStatus(codes.Error, waitErr.Error())
 					return nil, waitErr
 				}
 				continue
@@ -294,21 +313,29 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 
 		c.logger.Debug(ctx, "httpclient request",
 			log.F("method", req.Method),
-			log.F("url", req.URL.String()),
+			log.F("url", safeURL),
 			log.F("status", resp.StatusCode),
 			log.F("latency", latency.String()),
 			log.F("attempt", i+1),
 		)
 
-		span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
+		span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
 		// Retry on retryable status codes, but only for idempotent methods.
 		if retryableStatusCodes[resp.StatusCode] && canRetry && i < attempts-1 {
 			lastErr = fmt.Errorf("httpclient: server error %d", resp.StatusCode)
-			if waitErr := backoffSleep(ctx, c.cfg.RetryWait, i); waitErr != nil {
+			if waitErr := c.retryWait(ctx, resp, i); waitErr != nil {
+				span.RecordError(waitErr)
+				span.SetStatus(codes.Error, waitErr.Error())
 				return nil, waitErr
 			}
 			continue
+		}
+
+		// Per OpenTelemetry HTTP client semantic conventions, 4xx/5xx final
+		// responses mark the client span with Error status.
+		if resp.StatusCode >= http.StatusBadRequest {
+			span.SetStatus(codes.Error, http.StatusText(resp.StatusCode))
 		}
 
 		return &Response{Response: resp, body: body}, nil
@@ -336,6 +363,67 @@ func readBodyLimited(r io.Reader, maxBytes int64) ([]byte, error) {
 	return b, nil
 }
 
+// retryWait waits before the next retry attempt, honoring the server's
+// Retry-After header on 429/503 responses (capped to avoid unbounded waits)
+// and falling back to exponential backoff with jitter otherwise.
+func (c *Client) retryWait(ctx context.Context, resp *http.Response, attempt int) error {
+	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+		if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			maxWait := defaultMaxRetryAfter
+			if c.cfg.Timeout > 0 && c.cfg.Timeout < maxWait {
+				maxWait = c.cfg.Timeout
+			}
+			if d > maxWait {
+				d = maxWait
+			}
+			return sleepContext(ctx, d)
+		}
+	}
+	return backoffSleep(ctx, c.cfg.RetryWait, attempt)
+}
+
+// parseRetryAfter parses an RFC 9110 §10.2.3 Retry-After header value
+// (either non-negative delta-seconds or an HTTP-date).
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	s := strings.TrimSpace(header)
+	if s == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+		if secs > maxDurationSeconds {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// sleepContext sleeps for d or returns early if ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // backoffSleep sleeps with exponential backoff + jitter, respecting context cancellation.
 func backoffSleep(ctx context.Context, base time.Duration, attempt int) error {
 	// Exponential: base, 2*base, 4*base, ... Cap the shift so a pathological
@@ -352,13 +440,7 @@ func backoffSleep(ctx context.Context, base time.Duration, attempt int) error {
 	if backoff < 0 {
 		backoff = base
 	}
-
-	select {
-	case <-time.After(backoff):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return sleepContext(ctx, backoff)
 }
 
 // Get is a convenience method for GET requests.

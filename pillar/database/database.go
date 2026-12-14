@@ -73,7 +73,7 @@ func (m *Manager) Names() []string {
 }
 
 // openDB creates a new gorm.DB from config.
-func openDB(cfg Config, l log.Logger) (*gorm.DB, error) {
+func openDB(name string, cfg Config, l log.Logger) (*gorm.DB, error) {
 	var dialector gorm.Dialector
 	switch cfg.Driver {
 	case "mysql":
@@ -141,6 +141,11 @@ func openDB(cfg Config, l log.Logger) (*gorm.DB, error) {
 	if err := sqlDB.Ping(); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("database: ping: %w", err)
+	}
+
+	if err := db.Use(newOtelPlugin(cfg.Driver, name, ignoreNotFound)); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("database: install otel plugin: %w", err)
 	}
 
 	return db, nil

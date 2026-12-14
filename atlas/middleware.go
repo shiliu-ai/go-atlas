@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/shiliu-ai/go-atlas/aether/i18n"
 	"github.com/shiliu-ai/go-atlas/aether/log"
 	"github.com/shiliu-ai/go-atlas/aether/response"
+	"github.com/shiliu-ai/go-atlas/internal/redact"
 )
 
 // --- Middleware setup ---
@@ -174,46 +174,6 @@ var sensitiveHeaders = []string{
 	"X-Xsrf-Token",
 }
 
-// sensitiveQueryParams are redacted (case-insensitively) from the request URL in
-// the panic dump so credentials passed as query parameters never land in logs.
-var sensitiveQueryParams = map[string]bool{
-	"access_token": true,
-	"token":        true,
-	"api_key":      true,
-	"apikey":       true,
-	"secret":       true,
-	"password":     true,
-	"sig":          true,
-	"signature":    true,
-	"code":         true,
-}
-
-// redactRawQuery redacts values of sensitive query parameters (case-insensitively)
-// from a URL raw query string. If no sensitive parameters are present, raw is
-// returned unchanged.
-func redactRawQuery(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	q, err := url.ParseQuery(raw)
-	if err != nil {
-		// Unparseable query strings could still contain credentials; never echo
-		// them verbatim into logs.
-		return "[REDACTED_INVALID_QUERY]"
-	}
-	redacted := false
-	for k := range q {
-		if sensitiveQueryParams[strings.ToLower(k)] {
-			q.Set(k, "[REDACTED]")
-			redacted = true
-		}
-	}
-	if !redacted {
-		return raw
-	}
-	return q.Encode()
-}
-
 // redactedRequestDump dumps a request (headers only, no body) for panic logging
 // with sensitive headers and query parameters redacted. It clones the request so
 // the original is untouched. Returns "" for a nil request or on dump error.
@@ -230,7 +190,7 @@ func redactedRequestDump(r *http.Request) string {
 	// r.Clone deep-copies the URL, so mutating the query here can't affect the
 	// live request.
 	if safe.URL != nil && safe.URL.RawQuery != "" {
-		redactedQuery := redactRawQuery(safe.URL.RawQuery)
+		redactedQuery := redact.RawQuery(safe.URL.RawQuery)
 		if redactedQuery != safe.URL.RawQuery {
 			safe.URL.RawQuery = redactedQuery
 			// DumpRequest renders the request line from RequestURI when set (it is
@@ -311,7 +271,7 @@ func loggingMiddleware(logger log.Logger) gin.HandlerFunc {
 		c.Next()
 
 		if raw != "" {
-			path = path + "?" + redactRawQuery(raw)
+			path = path + "?" + redact.RawQuery(raw)
 		}
 
 		latency := time.Since(start)

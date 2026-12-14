@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // RedisConfig holds Redis connection configuration.
@@ -26,6 +28,9 @@ type RedisConfig struct {
 // RedisCache implements Cache using Redis.
 type RedisCache struct {
 	client *redis.Client
+
+	metricMu  sync.Mutex
+	metricReg metric.Registration
 }
 
 func buildRedisOptions(cfg RedisConfig) *redis.Options {
@@ -49,6 +54,7 @@ func buildRedisOptions(cfg RedisConfig) *redis.Options {
 // newRedis creates a new RedisCache.
 func newRedis(cfg RedisConfig) (*RedisCache, error) {
 	client := redis.NewClient(buildRedisOptions(cfg))
+	client.AddHook(newOtelHook(cfg.Addr, cfg.DB))
 
 	pingTimeout := cfg.DialTimeout
 	if pingTimeout <= 0 {
@@ -61,7 +67,10 @@ func newRedis(cfg RedisConfig) (*RedisCache, error) {
 		return nil, fmt.Errorf("cache: redis ping: %w", err)
 	}
 
-	return &RedisCache{client: client}, nil
+	return &RedisCache{
+		client:    client,
+		metricReg: registerPoolMetrics(client, cfg.Addr, cfg.DB),
+	}, nil
 }
 
 // Client returns the underlying redis.Client for advanced usage.

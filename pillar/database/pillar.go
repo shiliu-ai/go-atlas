@@ -41,8 +41,8 @@ func (m *Manager) Init(core *atlas.Core) error {
 		return fmt.Errorf("databases: %w", err)
 	}
 	m.logger = core.Logger("database")
-	m.reg = lazy.New("database", cfg, func(_ string, c Config) (*gorm.DB, error) {
-		db, err := openDB(c, m.logger)
+	m.reg = lazy.New("database", cfg, func(name string, c Config) (*gorm.DB, error) {
+		db, err := openDB(name, c, m.logger)
 		if err != nil {
 			return nil, err
 		}

@@ -43,10 +43,20 @@ func (r *RedisCache) Init(core *atlas.Core) error {
 		return err
 	}
 	r.client = rc.client
+	r.metricMu.Lock()
+	r.metricReg = rc.metricReg
+	r.metricMu.Unlock()
 	return nil
 }
 
 func (r *RedisCache) Stop(_ context.Context) error {
+	r.metricMu.Lock()
+	if r.metricReg != nil {
+		_ = r.metricReg.Unregister()
+		r.metricReg = nil
+	}
+	r.metricMu.Unlock()
+
 	if r.client != nil {
 		return r.client.Close()
 	}
