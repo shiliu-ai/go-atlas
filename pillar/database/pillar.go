@@ -7,7 +7,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
-	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Pillar returns an atlas.Option that registers the database Pillar.
@@ -41,7 +40,7 @@ func (m *Manager) Init(core *atlas.Core) error {
 		return fmt.Errorf("databases: %w", err)
 	}
 	m.logger = core.Logger("database")
-	m.reg = lazy.New("database", cfg, func(name string, c Config) (*gorm.DB, error) {
+	m.reg = atlas.NewLazyRegistry("database", cfg, func(name string, c Config) (*gorm.DB, error) {
 		db, err := openDB(name, c, m.logger)
 		if err != nil {
 			return nil, err

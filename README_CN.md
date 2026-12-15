@@ -40,6 +40,14 @@ func main() {
 go get github.com/shiliu-ai/go-atlas
 ```
 
+依赖重型云厂商 SDK 的 Pillar 作为独立子模块发布，保持核心模块依赖轻量；按需安装即可（import 路径不变）：
+
+```bash
+go get github.com/shiliu-ai/go-atlas/pillar/storage  # S3 / COS / OSS / TOS
+go get github.com/shiliu-ai/go-atlas/pillar/sms      # 腾讯云短信
+go get github.com/shiliu-ai/go-atlas/pillar/email    # SMTP / 腾讯云 SES
+```
+
 需要 Go 1.25+。
 
 ## 架构概览
@@ -67,15 +75,15 @@ pillar/             立柱 — 可插拔基础设施（通过 Pillar() 按需注
   ├── auth          JWT 认证（令牌轮换、重放检测、吊销）
   ├── cache         Redis 缓存 + 分布式锁
   ├── database      GORM（MySQL/PostgreSQL，多命名连接）
-  ├── email         邮件发送（SMTP、腾讯云 SES）
+  ├── email         邮件发送（SMTP、腾讯云 SES）［独立子模块］
   ├── httpclient    生产级 HTTP 客户端
   ├── oauth         OAuth2 提供商
   ├── ratelimit     基于 Redis 的分布式限流器
   ├── scheduler     分布式定时任务调度器
   ├── serviceclient 类型化服务间 RPC
-  ├── sms           短信发送（腾讯云）
+  ├── sms           短信发送（腾讯云）［独立子模块］
   ├── snowflake     分布式 Snowflake Worker ID 自动租约分配
-  ├── storage       对象存储（S3/COS/OSS/TOS）
+  ├── storage       对象存储（S3/COS/OSS/TOS）［独立子模块］
   └── telemetry     OpenTelemetry 链路追踪 + 指标（共享 Resource，OTLP + Prometheus）
 artifact/           神器 — 独立工具集（零框架依赖）
   ├── crypto        密码哈希、AES-GCM 加密
@@ -498,7 +506,7 @@ ok, err := l.Extend(ctx, 30*time.Second)  // 延长锁的 TTL
 
 ### 对象存储
 
-一套接口，四家云厂商。切换后端只需改一行配置。支持多个命名存储实例。
+一套接口，四家云厂商。切换后端只需改一行配置。支持多个命名存储实例。作为独立子模块按需安装（`go get github.com/shiliu-ai/go-atlas/pillar/storage`）。
 
 | 驱动 | 提供商 |
 |------|--------|
@@ -523,7 +531,7 @@ store, err := stm.Get("backup")
 
 ### 短信（SMS）
 
-统一短信发送接口，支持多服务商（腾讯云）；命名实例支持多租户/OEM 场景。
+统一短信发送接口，支持多服务商（腾讯云）；命名实例支持多租户/OEM 场景。作为独立子模块按需安装（`go get github.com/shiliu-ai/go-atlas/pillar/sms`）。
 
 ```go
 a := atlas.New("my-service", sms.Pillar())

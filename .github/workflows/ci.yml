@@ -29,6 +29,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
 
       - name: Check formatting
         run: |
@@ -39,11 +40,37 @@ jobs:
             exit 1
           fi
 
-      - name: Vet
-        run: go vet ./...
+      - name: Check sub-module version alignment
+        run: |
+          versions=$(
+            for mod in pillar/storage pillar/sms pillar/email; do
+              awk '/^\tgithub\.com\/shiliu-ai\/go-atlas / { print $2 }' "$mod/go.mod"
+            done | sort -u
+          )
+          count=$(echo "$versions" | grep -c .)
+          if [ "$count" -ne 1 ]; then
+            echo "Sub-modules reference mismatched go-atlas versions:"
+            echo "$versions"
+            exit 1
+          fi
 
-      - name: Build
-        run: go build ./...
+      - name: Vet all modules
+        run: |
+          for mod in . pillar/storage pillar/sms pillar/email; do
+            echo "==> go vet ($mod)"
+            go -C "$mod" vet ./...
+          done
 
-      - name: Test (with race detector)
-        run: go test -race -count=1 ./...
+      - name: Build all modules
+        run: |
+          for mod in . pillar/storage pillar/sms pillar/email; do
+            echo "==> go build ($mod)"
+            go -C "$mod" build ./...
+          done
+
+      - name: Test all modules (with race detector)
+        run: |
+          for mod in . pillar/storage pillar/sms pillar/email; do
+            echo "==> go test -race ($mod)"
+            go -C "$mod" test -race -count=1 ./...
+          done

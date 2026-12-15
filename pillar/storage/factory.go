@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/shiliu-ai/go-atlas/internal/lazy"
+	"github.com/shiliu-ai/go-atlas/atlas"
 )
 
 const DefaultName = "default"
@@ -36,7 +36,7 @@ func newStorage(ctx context.Context, cfg Config) (Storage, error) {
 
 // Manager manages multiple named storage instances with lazy initialization.
 type Manager struct {
-	reg *lazy.Registry[Config, Storage]
+	reg *atlas.LazyRegistry[Config, Storage]
 }
 
 // Get returns the named storage instance, initializing it on first access.

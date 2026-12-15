@@ -5,12 +5,11 @@ import (
 	"fmt"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
-	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Manager manages multiple named Email instances with lazy initialization.
 type Manager struct {
-	reg *lazy.Registry[Config, Email]
+	reg *atlas.LazyRegistry[Config, Email]
 }
 
 // Get returns the named Email instance, initializing it on first access.
@@ -63,7 +62,7 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("email", &cfg); err != nil {
 		return fmt.Errorf("email: %w", err)
 	}
-	m.reg = lazy.New("email", cfg, func(_ string, c Config) (Email, error) {
+	m.reg = atlas.NewLazyRegistry("email", cfg, func(_ string, c Config) (Email, error) {
 		return newEmail(c)
 	})
 	return nil

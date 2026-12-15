@@ -1,6 +1,4 @@
-// Package lazy provides a concurrency-safe, double-checked lazy registry for
-// named infrastructure instances (databases, object storage, email, SMS).
-package lazy
+package atlas
 
 import (
 	"fmt"
@@ -9,9 +7,11 @@ import (
 	"sync"
 )
 
-// Registry manages named configurations and lazily initializes instances on
-// first Get, caching them for subsequent calls.
-type Registry[C any, T any] struct {
+// LazyRegistry is a concurrency-safe, double-checked lazy registry for named
+// infrastructure instances (databases, object storage, email, SMS, or custom
+// external Pillars). It manages named configurations and initializes each
+// instance at most once on first Get, caching it for subsequent calls.
+type LazyRegistry[C any, T any] struct {
 	kind    string
 	configs map[string]C
 	initFn  func(name string, cfg C) (T, error)
@@ -20,22 +20,22 @@ type Registry[C any, T any] struct {
 	instances map[string]T
 }
 
-// New creates a Registry for the given resource kind (used in error messages),
-// config map, and constructor function.
-func New[C any, T any](kind string, configs map[string]C, initFn func(name string, cfg C) (T, error)) *Registry[C, T] {
-	return &Registry[C, T]{
+// NewLazyRegistry creates a LazyRegistry for the given resource kind (used in
+// error messages), config map, and constructor function.
+func NewLazyRegistry[C any, T any](kind string, configs map[string]C, initFn func(name string, cfg C) (T, error)) *LazyRegistry[C, T] {
+	return &LazyRegistry[C, T]{
 		kind:      kind,
-		configs:   configs,
+		configs:   maps.Clone(configs),
 		initFn:    initFn,
 		instances: make(map[string]T, len(configs)),
 	}
 }
 
 // Get returns the named instance, initializing it once on first access.
-func (r *Registry[C, T]) Get(name string) (T, error) {
+func (r *LazyRegistry[C, T]) Get(name string) (T, error) {
 	if r == nil {
 		var zero T
-		return zero, fmt.Errorf("lazy: registry not initialized")
+		return zero, fmt.Errorf("atlas: lazy registry not initialized")
 	}
 
 	// Fast path: already initialized.
@@ -76,7 +76,7 @@ func (r *Registry[C, T]) Get(name string) (T, error) {
 }
 
 // MustGet returns the named instance or panics on error.
-func (r *Registry[C, T]) MustGet(name string) T {
+func (r *LazyRegistry[C, T]) MustGet(name string) T {
 	inst, err := r.Get(name)
 	if err != nil {
 		panic(err)
@@ -85,7 +85,7 @@ func (r *Registry[C, T]) MustGet(name string) T {
 }
 
 // Config returns the raw configuration for name.
-func (r *Registry[C, T]) Config(name string) (C, bool) {
+func (r *LazyRegistry[C, T]) Config(name string) (C, bool) {
 	if r == nil {
 		var zero C
 		return zero, false
@@ -95,7 +95,7 @@ func (r *Registry[C, T]) Config(name string) (C, bool) {
 }
 
 // Names returns all configured instance names in sorted order.
-func (r *Registry[C, T]) Names() []string {
+func (r *LazyRegistry[C, T]) Names() []string {
 	if r == nil {
 		return nil
 	}
@@ -110,7 +110,7 @@ func (r *Registry[C, T]) Names() []string {
 // Snapshot returns a shallow copy of currently initialized instances so callers
 // (such as Health checks or metrics callbacks) can iterate without holding the
 // registry lock across network I/O.
-func (r *Registry[C, T]) Snapshot() map[string]T {
+func (r *LazyRegistry[C, T]) Snapshot() map[string]T {
 	if r == nil {
 		return nil
 	}
@@ -126,7 +126,7 @@ func (r *Registry[C, T]) Snapshot() map[string]T {
 
 // Reset atomically swaps out and returns all initialized instances, leaving
 // the registry empty. Intended for Stop/shutdown cleanup.
-func (r *Registry[C, T]) Reset() map[string]T {
+func (r *LazyRegistry[C, T]) Reset() map[string]T {
 	if r == nil {
 		return nil
 	}

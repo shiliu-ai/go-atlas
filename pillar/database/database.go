@@ -15,7 +15,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
-	"github.com/shiliu-ai/go-atlas/internal/lazy"
+	"github.com/shiliu-ai/go-atlas/atlas"
 )
 
 const (
@@ -45,7 +45,7 @@ type Config struct {
 // Manager manages multiple named database connections with lazy initialization
 // (or eager fail-fast initialization when Config.EagerInit is true).
 type Manager struct {
-	reg    *lazy.Registry[Config, *gorm.DB]
+	reg    *atlas.LazyRegistry[Config, *gorm.DB]
 	logger log.Logger
 
 	metricMu  sync.Mutex

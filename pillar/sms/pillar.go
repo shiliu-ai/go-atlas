@@ -5,12 +5,11 @@ import (
 	"fmt"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
-	"github.com/shiliu-ai/go-atlas/internal/lazy"
 )
 
 // Manager manages multiple named SMS instances with lazy initialization.
 type Manager struct {
-	reg *lazy.Registry[Config, SMS]
+	reg *atlas.LazyRegistry[Config, SMS]
 }
 
 // Get returns the named SMS instance, initializing it on first access.
@@ -63,7 +62,7 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("sms", &cfg); err != nil {
 		return fmt.Errorf("sms: %w", err)
 	}
-	m.reg = lazy.New("sms", cfg, func(_ string, c Config) (SMS, error) {
+	m.reg = atlas.NewLazyRegistry("sms", cfg, func(_ string, c Config) (SMS, error) {
 		return newSMS(c)
 	})
 	return nil

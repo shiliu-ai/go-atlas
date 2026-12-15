@@ -1,4 +1,4 @@
-package lazy
+package atlas
 
 import (
 	"errors"
@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-func TestRegistry_LazySingleInitAndConcurrency(t *testing.T) {
+func TestLazyRegistry_SingleInitAndConcurrency(t *testing.T) {
 	var initCalls atomic.Int32
-	reg := New("widget", map[string]string{
+	reg := NewLazyRegistry("widget", map[string]string{
 		"beta":  "b",
 		"alpha": "a",
 	}, func(name, cfg string) (string, error) {
@@ -60,9 +60,9 @@ func TestRegistry_LazySingleInitAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestRegistry_ErrorsAndMustGet(t *testing.T) {
+func TestLazyRegistry_ErrorsAndMustGet(t *testing.T) {
 	boom := errors.New("dial failed")
-	reg := New("db", map[string]string{"bad": "x"}, func(_, _ string) (string, error) {
+	reg := NewLazyRegistry("db", map[string]string{"bad": "x"}, func(_, _ string) (string, error) {
 		return "", boom
 	})
 
@@ -79,4 +79,22 @@ func TestRegistry_ErrorsAndMustGet(t *testing.T) {
 		}
 	}()
 	_ = reg.MustGet("missing")
+}
+
+func TestLazyRegistry_DefensivelyCopiesConfigs(t *testing.T) {
+	cfgs := map[string]string{"primary": "dsn-1"}
+	reg := NewLazyRegistry("db", cfgs, func(_, cfg string) (string, error) {
+		return cfg, nil
+	})
+
+	// Mutating the caller's map after construction must not affect the registry.
+	cfgs["primary"] = "mutated"
+	cfgs["injected"] = "evil"
+
+	if got, ok := reg.Config("primary"); !ok || got != "dsn-1" {
+		t.Fatalf("Config(primary) = (%q, %v), want (dsn-1, true)", got, ok)
+	}
+	if _, ok := reg.Config("injected"); ok {
+		t.Fatal("caller map mutation leaked into registry")
+	}
 }

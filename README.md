@@ -40,6 +40,14 @@ That's it. You get structured logging, request IDs, panic recovery, CORS, i18n, 
 go get github.com/shiliu-ai/go-atlas
 ```
 
+Cloud-SDK-backed Pillars live in independent sub-modules so the core module stays free of vendor SDK dependencies. Install only what you need (import paths remain unchanged):
+
+```bash
+go get github.com/shiliu-ai/go-atlas/pillar/storage  # S3 / COS / OSS / TOS
+go get github.com/shiliu-ai/go-atlas/pillar/sms      # Tencent Cloud SMS
+go get github.com/shiliu-ai/go-atlas/pillar/email    # SMTP / Tencent Cloud SES
+```
+
 Requires Go 1.25+.
 
 ## Architecture
@@ -67,15 +75,15 @@ pillar/             The columns — pluggable infrastructure (opt-in via Pillar(
   ├── auth          JWT authentication (rotation, replay detection, revocation)
   ├── cache         Redis cache + distributed locks
   ├── database      GORM (MySQL/PostgreSQL, multiple named connections)
-  ├── email         Email sending (SMTP, Tencent Cloud SES)
+  ├── email         Email sending (SMTP, Tencent Cloud SES) [sub-module]
   ├── httpclient    Production-ready HTTP client
   ├── oauth         OAuth2 providers
   ├── ratelimit     Distributed Redis rate limiter
   ├── scheduler     Distributed cron scheduler
   ├── serviceclient Typed inter-service RPC
-  ├── sms           SMS sending (Tencent Cloud)
+  ├── sms           SMS sending (Tencent Cloud) [sub-module]
   ├── snowflake     Distributed Snowflake worker-ID allocator with lease
-  ├── storage       Object storage (S3/COS/OSS/TOS)
+  ├── storage       Object storage (S3/COS/OSS/TOS) [sub-module]
   └── telemetry     OpenTelemetry tracing + metrics (unified Resource, OTLP + Prometheus)
 artifact/           Divine tools — standalone utilities (zero framework dependency)
   ├── crypto        Password hashing, AES-GCM encryption
@@ -523,7 +531,7 @@ ok, err := l.Extend(ctx, 30*time.Second)  // extend TTL
 
 ### Object Storage
 
-One interface, four cloud providers. Switch backends by changing a config line. Supports multiple named storage instances.
+One interface, four cloud providers. Switch backends by changing a config line. Supports multiple named storage instances. Distributed as an independent sub-module (`go get github.com/shiliu-ai/go-atlas/pillar/storage`).
 
 | Driver | Provider |
 |--------|----------|
@@ -548,7 +556,7 @@ store, err := stm.Get("backup")
 
 ### SMS
 
-Unified SMS sending with multi-provider support (Tencent Cloud); named instances for multi-tenant/OEM scenarios.
+Unified SMS sending with multi-provider support (Tencent Cloud); named instances for multi-tenant/OEM scenarios. Distributed as an independent sub-module (`go get github.com/shiliu-ai/go-atlas/pillar/sms`).
 
 ```go
 a := atlas.New("my-service", sms.Pillar())
