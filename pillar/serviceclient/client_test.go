@@ -11,6 +11,11 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shiliu-ai/go-atlas/aether/errors"
 	"github.com/shiliu-ai/go-atlas/atlas"
@@ -317,6 +322,72 @@ func TestDo_PropagatesErrorEnvelopeDetails(t *testing.T) {
 		}
 		if se.Details() != nil {
 			t.Fatalf("se.Details() = %#v, want nil for null data", se.Details())
+		}
+	})
+}
+
+func TestDo_OTelSpanKindLowCardinalityAndUnmarshalError(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	}()
+
+	t.Run("success span uses SpanKindClient and low-cardinality name", func(t *testing.T) {
+		exporter.Reset()
+		svc := &stubService{
+			name:       "account",
+			statusCode: http.StatusOK,
+			body:       `{"code":0,"message":"ok","data":{"id":"u-99"}}`,
+		}
+		var dst map[string]string
+		if err := Get(context.Background(), svc, "/v1/users/u-99", &dst); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+
+		spans := exporter.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("spans = %d, want 1", len(spans))
+		}
+		sp := spans[0]
+		if sp.SpanKind != trace.SpanKindClient {
+			t.Errorf("SpanKind = %v, want SpanKindClient", sp.SpanKind)
+		}
+		if sp.Name != "SVC account GET" {
+			t.Errorf("span Name = %q, want low-cardinality %q", sp.Name, "SVC account GET")
+		}
+		if sp.InstrumentationScope.Name != "github.com/shiliu-ai/go-atlas/pillar/serviceclient" {
+			t.Errorf("scope = %q", sp.InstrumentationScope.Name)
+		}
+		attrs := make(map[string]string)
+		for _, a := range sp.Attributes {
+			attrs[string(a.Key)] = a.Value.Emit()
+		}
+		if attrs["http.response.status_code"] != "200" {
+			t.Errorf("http.response.status_code = %q, want 200", attrs["http.response.status_code"])
+		}
+		if attrs["service.path"] != "/v1/users/u-99" {
+			t.Errorf("service.path = %q, want /v1/users/u-99", attrs["service.path"])
+		}
+	})
+
+	t.Run("invalid JSON marks span as Error", func(t *testing.T) {
+		exporter.Reset()
+		svc := &stubService{
+			name:       "account",
+			statusCode: http.StatusOK,
+			body:       `{not-json`,
+		}
+		var dst map[string]string
+		if err := Get(context.Background(), svc, "/v1/users/1", &dst); err == nil {
+			t.Fatal("expected unmarshal error")
+		}
+		spans := exporter.GetSpans()
+		if len(spans) != 1 || spans[0].Status.Code != codes.Error {
+			t.Fatalf("expected Error span status on unmarshal failure, got %+v", spans)
 		}
 	})
 }

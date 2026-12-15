@@ -46,6 +46,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shiliu-ai/go-atlas/aether/errors"
 	"github.com/shiliu-ai/go-atlas/aether/log"
@@ -351,8 +352,10 @@ type serviceResponse struct {
 // body is optional (pass nil for GET/DELETE).
 // result receives the unwrapped "data" field (pass nil to ignore).
 func Do[T any](ctx context.Context, c Service, method, path string, body any, result *T, opts ...RequestOption) error {
-	tracer := otel.Tracer("serviceclient")
-	ctx, span := tracer.Start(ctx, fmt.Sprintf("SVC %s %s", c.Name(), path))
+	tracer := otel.Tracer("github.com/shiliu-ai/go-atlas/pillar/serviceclient")
+	ctx, span := tracer.Start(ctx, fmt.Sprintf("SVC %s %s", c.Name(), method),
+		trace.WithSpanKind(trace.SpanKindClient),
+	)
 	defer span.End()
 
 	span.SetAttributes(
@@ -368,7 +371,7 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 		return err
 	}
 
-	span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
+	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
 	// Non-2xx HTTP status.
 	// Atlas upstream services return HTTP 4xx/5xx with the standard R{code, message}
@@ -392,6 +395,8 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 
 	var envelope serviceResponse
 	if err := json.Unmarshal(resp.Bytes(), &envelope); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return fmt.Errorf("serviceclient[%s]: unmarshal response: %w", c.Name(), err)
 	}
 
@@ -408,6 +413,8 @@ func Do[T any](ctx context.Context, c Service, method, path string, body any, re
 
 	if result != nil && len(envelope.Data) > 0 {
 		if err := json.Unmarshal(envelope.Data, result); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("serviceclient[%s]: unmarshal data: %w", c.Name(), err)
 		}
 	}
