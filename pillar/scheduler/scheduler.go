@@ -3,13 +3,16 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
 	"github.com/robfig/cron/v3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
 )
@@ -106,17 +109,33 @@ func (m *Manager) baseCtx() context.Context {
 	return context.Background()
 }
 
-// runJob executes one occurrence, applying the optional single-executor lock
-// and recovering from panics so one bad run cannot crash the scheduler.
+// runJob executes one occurrence inside a root OpenTelemetry span, applying
+// the optional single-executor lock and recovering from panics so one bad run
+// cannot crash the scheduler.
 func (m *Manager) runJob(job Job) {
-	ctx := m.ctx
-	if ctx == nil {
-		ctx = context.Background()
+	baseCtx := m.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
+
+	tracer := otel.Tracer("github.com/shiliu-ai/go-atlas/pillar/scheduler")
+	ctx, span := tracer.Start(baseCtx, "scheduler.job "+job.Name,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attribute.String("scheduler.job.name", job.Name)),
+	)
+	defer span.End()
+
 	defer func() {
 		if r := recover(); r != nil {
+			err := fmt.Errorf("scheduler job %q panicked: %v", job.Name, r)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			span.SetAttributes(attribute.String("scheduler.job.result", "failed"))
 			m.logger.Error(ctx, "scheduler job panicked",
-				log.F("job", job.Name), log.F("error", r))
+				log.F("job", job.Name),
+				log.F("error", r),
+				log.F("stack", string(debug.Stack())),
+			)
 			m.recordRun("failed")
 		}
 	}()
@@ -124,12 +143,16 @@ func (m *Manager) runJob(job Job) {
 	if job.Lock != nil {
 		acquired, err := job.Lock.Acquire(ctx)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			span.SetAttributes(attribute.String("scheduler.job.result", "skipped"))
 			m.logger.Error(ctx, "scheduler job lock error",
 				log.F("job", job.Name), log.F("error", err))
 			m.recordRun("skipped")
 			return
 		}
 		if !acquired {
+			span.SetAttributes(attribute.String("scheduler.job.result", "skipped"))
 			m.logger.Debug(ctx, "scheduler job skipped: lock held elsewhere",
 				log.F("job", job.Name))
 			m.recordRun("skipped")
@@ -144,10 +167,14 @@ func (m *Manager) runJob(job Job) {
 	}
 
 	if err := job.Run(ctx); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.SetAttributes(attribute.String("scheduler.job.result", "failed"))
 		m.logger.Error(ctx, "scheduler job failed",
 			log.F("job", job.Name), log.F("error", err))
 		m.recordRun("failed")
 		return
 	}
+	span.SetAttributes(attribute.String("scheduler.job.result", "success"))
 	m.recordRun("success")
 }

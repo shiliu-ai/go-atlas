@@ -9,8 +9,12 @@ import (
 
 	"github.com/robfig/cron/v3"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
 )
@@ -246,5 +250,49 @@ func TestScheduler_Metrics(t *testing.T) {
 
 	if got := sumCounter(t, reader, "scheduler.job.runs"); got != 2 {
 		t.Fatalf("scheduler.job.runs = %d, want 2", got)
+	}
+}
+
+func TestScheduler_RootSpanAndPanicTrace(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	}()
+
+	m := testManager()
+	var sawTraceID bool
+	m.runJob(Job{
+		Name: "daily-sync",
+		Spec: "@every 1h",
+		Run: func(ctx context.Context) error {
+			sawTraceID = trace.SpanFromContext(ctx).SpanContext().HasTraceID()
+			return nil
+		},
+	})
+	if !sawTraceID {
+		t.Fatal("expected job.Run ctx to carry an active trace span")
+	}
+
+	m.runJob(Job{
+		Name: "panicky",
+		Spec: "@every 1h",
+		Run: func(context.Context) error {
+			panic("unexpected nil")
+		},
+	})
+
+	spans := exporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %d, want 2", len(spans))
+	}
+	if spans[0].Name != "scheduler.job daily-sync" || spans[0].SpanKind != trace.SpanKindInternal {
+		t.Fatalf("unexpected success span: name=%q kind=%v", spans[0].Name, spans[0].SpanKind)
+	}
+	if spans[1].Name != "scheduler.job panicky" || spans[1].Status.Code != codes.Error {
+		t.Fatalf("expected panicked job span to have Error status, got name=%q status=%v", spans[1].Name, spans[1].Status)
 	}
 }

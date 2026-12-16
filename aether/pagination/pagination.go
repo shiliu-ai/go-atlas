@@ -32,17 +32,23 @@ func (r *Request) Offset() int {
 	return (r.Page - 1) * r.Size
 }
 
-// Response is the paginated result envelope.
-type Response struct {
-	List  any   `json:"list"`
+// Response is a type-safe paginated result envelope.
+// Nil slices are normalized to an empty slice by NewResponse so JSON always
+// serializes "list": [] rather than null.
+type Response[T any] struct {
+	List  []T   `json:"list"`
 	Total int64 `json:"total"`
 	Page  int   `json:"page"`
 	Size  int   `json:"size"`
 }
 
-// NewResponse creates a paginated response.
-func NewResponse(list any, total int64, req Request) *Response {
-	return &Response{
+// NewResponse creates a paginated response for list. A nil list is normalized
+// to a non-nil empty slice so JSON clients always receive an array.
+func NewResponse[T any](list []T, total int64, req Request) *Response[T] {
+	if list == nil {
+		list = make([]T, 0)
+	}
+	return &Response[T]{
 		List:  list,
 		Total: total,
 		Page:  req.Page,
@@ -53,7 +59,9 @@ func NewResponse(list any, total int64, req Request) *Response {
 // FromContext extracts and normalizes pagination parameters from gin.Context.
 func FromContext(c *gin.Context) Request {
 	var req Request
-	_ = c.ShouldBindQuery(&req)
+	if c != nil {
+		_ = c.ShouldBindQuery(&req)
+	}
 	req.Normalize()
 	return req
 }

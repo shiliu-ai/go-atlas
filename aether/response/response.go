@@ -16,7 +16,7 @@ import (
 type R struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
-	Data    any    `json:"data"`
+	Data    any    `json:"data,omitempty"`
 	TraceID string `json:"trace_id,omitempty"`
 }
 

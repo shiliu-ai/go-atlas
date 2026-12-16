@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -101,6 +102,9 @@ func TestErr_WithHTTPStatusOverride(t *testing.T) {
 	}
 	if r.Data != nil {
 		t.Errorf("Data = %v, want nil when error has no details", r.Data)
+	}
+	if strings.Contains(w.Body.String(), `"data"`) {
+		t.Errorf("expected data field to be omitted when nil, got %s", w.Body.String())
 	}
 }
 

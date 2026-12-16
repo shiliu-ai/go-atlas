@@ -1,8 +1,10 @@
 package pagination
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -36,6 +38,13 @@ func TestNormalizeAndOffset(t *testing.T) {
 
 func TestFromContextAndNewResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+
+	// Nil context gracefully returns normalized defaults.
+	nilPG := FromContext(nil)
+	if nilPG.Page != DefaultPage || nilPG.Size != DefaultSize {
+		t.Fatalf("FromContext(nil) = %+v, want defaults", nilPG)
+	}
+
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/items?page=4&size=25", nil)
@@ -46,7 +55,18 @@ func TestFromContextAndNewResponse(t *testing.T) {
 	}
 
 	resp := NewResponse([]string{"a", "b"}, 100, pg)
-	if resp.Total != 100 || resp.Page != 4 || resp.Size != 25 {
+	if resp.Total != 100 || resp.Page != 4 || resp.Size != 25 || len(resp.List) != 2 {
 		t.Fatalf("NewResponse = %+v", resp)
+	}
+
+	// Nil slice must serialize as [] instead of null.
+	var nilItems []string
+	emptyResp := NewResponse(nilItems, 0, pg)
+	b, err := json.Marshal(emptyResp)
+	if err != nil {
+		t.Fatalf("marshal emptyResp: %v", err)
+	}
+	if !strings.Contains(string(b), `"list":[]`) {
+		t.Fatalf("expected JSON empty array for nil list, got %s", b)
 	}
 }

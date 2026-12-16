@@ -57,9 +57,9 @@ Atlas 按四个领域组织代码，命名源自希腊神话，但每个名称�
 | 领域 | 名称 | 神话含义 | 对应传统概念 | 放什么 |
 |------|------|----------|-------------|--------|
 | 核心 | **Atlas** | 擎天的泰坦 | **框架本体** | 配置、服务器、生命周期、中间件引擎 |
-| 内置 | **Aether** | 弥漫天际的神圣空气 | **核心库**（类比标准库 `net/http`） | errors、i18n、log、response——始终可用，无需配置 |
+| 内置 | **Aether** | 弥漫天际的神圣空气 | **核心库**（类比标准库 `net/http`） | errors、i18n、log、pagination、response、validate——始终可用，无需配置 |
 | 扩展 | **Pillar** | 撑起苍穹的石柱 | **插件 / 模块** | auth、database、cache、storage——按需注册，有生命周期 |
-| 工具 | **Artifact** | 众神锻造的器物 | **工具包**（类比 `utils/` 目录） | crypto、ID 生成、分页——纯函数，不依赖框架 |
+| 工具 | **Artifact** | 众神锻造的器物 | **工具包**（类比 `utils/` 目录） | crypto、ID 生成、JSON 工具——纯函数，零框架依赖 |
 
 > **速查口诀**：需要 `atlas.New()` 才能用的是 **Pillar**；任何 Go 项目都能直接用的是 **Artifact**；不用额外 import 就自动生效的是 **Aether**。
 
@@ -70,7 +70,9 @@ aether/             以太 — 内置必备组件（始终可用）
   ├── errors        结构化错误码 → HTTP 状态码映射
   ├── i18n          国际化，Accept-Language 自动检测
   ├── log           结构化日志（基于 slog）
-  └── response      统一 JSON API 响应
+  ├── pagination    分页绑定与响应
+  ├── response      统一 JSON API 响应
+  └── validate      请求绑定与校验
 pillar/             立柱 — 可插拔基础设施（通过 Pillar() 按需注册）
   ├── auth          JWT 认证（令牌轮换、重放检测、吊销）
   ├── cache         Redis 缓存 + 分布式锁
@@ -88,9 +90,7 @@ pillar/             立柱 — 可插拔基础设施（通过 Pillar() 按需注
 artifact/           神器 — 独立工具集（零框架依赖）
   ├── crypto        密码哈希、AES-GCM 加密
   ├── id            UUID、NanoID、ShortID、NumericID、Snowflake
-  ├── jsonutil      JSON 辅助工具
-  ├── pagination    分页绑定与响应
-  └── validate      请求绑定与校验
+  └── jsonutil      JSON 辅助工具
 ```
 
 ### Pillar 模式
@@ -621,6 +621,7 @@ errors.ErrBadRequest        // 400
 // 流式 API
 errors.ErrNotFound.WithMessage("用户不存在")
 errors.ErrNotFound.WithMsgKey("error.user_not_found")
+errors.ErrBadRequest.WithReason("CODE_EXPIRED")                    // 同码精确 errors.Is 匹配
 errors.ErrBadRequest.WithDetails(map[string]any{"field": "email"}) // 自动写入 R.Data
 
 // 在 handler 中使用
@@ -661,6 +662,8 @@ response.AbortErr(c, err)   // 同 Err 但中止中间件链
 ```
 
 ### 分页
+
+类型安全的泛型 `pagination.Response[T]`，自动将 `nil` 切片归一化为 `[]`，避免 JSON 输出 `null`：
 
 ```go
 authorized.GET("/users", func(c *gin.Context) {
@@ -787,7 +790,7 @@ telemetry:
     exemplars: true
 ```
 
-HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。全链路客户端追踪与指标同时覆盖出站 HTTP（`httpclient` / `serviceclient`）、GORM SQL 查询与数据库连接池（`database`）以及 Redis 命令/Pipeline 与连接池状态（`cache`），每个 API 响应都携带 `trace_id` 用于端到端排查。
+HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。全链路追踪与指标同时覆盖出站 HTTP（`httpclient` / `serviceclient`）、GORM SQL 查询与数据库连接池（`database`）、Redis 命令/Pipeline 与连接池状态（`cache`）以及定时任务根 Span（`scheduler`），每个 API 响应都携带 `trace_id` 用于端到端排查。
 
 扩展点（自定义 View、额外 Resource 属性、共享 Prometheus registry、可选关闭 OTel 全局注册）详见 [`pillar/telemetry/README.md`](pillar/telemetry/README.md)。
 

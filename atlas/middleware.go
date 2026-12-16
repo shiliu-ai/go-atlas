@@ -136,7 +136,7 @@ func (a *Atlas) coreMiddleware() ([]gin.HandlerFunc, error) {
 // MaxBodyBytes returns a Gin middleware that caps the incoming request body at
 // limit bytes. Requests declaring a larger Content-Length are rejected
 // immediately with 413 Payload Too Large; chunked/streaming bodies are wrapped
-// with http.MaxBytesReader so readers (including artifact/validate) abort once
+// with http.MaxBytesReader so readers (including aether/validate) abort once
 // the cap is exceeded. A non-positive limit is a no-op.
 func MaxBodyBytes(limit int64) gin.HandlerFunc {
 	if limit <= 0 {

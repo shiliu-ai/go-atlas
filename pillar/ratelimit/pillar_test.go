@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,5 +89,26 @@ func TestPillar_MalformedConfigFailsFast(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected error on malformed ratelimit.window")
+	}
+}
+
+func TestBuildRedisOptions_TLSAndACL(t *testing.T) {
+	opts := buildRedisOptions(Config{
+		Addr:     "redis.example.com:6380",
+		Username: "rl-user",
+		Password: "secret",
+		DB:       3,
+		TLS:      true,
+	})
+	if opts.Addr != "redis.example.com:6380" || opts.Username != "rl-user" || opts.Password != "secret" || opts.DB != 3 {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if opts.TLSConfig == nil || opts.TLSConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2+ config, got %+v", opts.TLSConfig)
+	}
+
+	plain := buildRedisOptions(Config{Addr: "127.0.0.1:6379"})
+	if plain.TLSConfig != nil {
+		t.Fatal("expected nil TLSConfig when TLS=false")
 	}
 }

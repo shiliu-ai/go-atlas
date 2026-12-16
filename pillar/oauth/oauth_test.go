@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/oauth2"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
+	"github.com/shiliu-ai/go-atlas/pillar/httpclient"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -73,9 +75,29 @@ func TestProvider_AuthCodeURL_Exchange_Client(t *testing.T) {
 		t.Fatalf("unexpected token request form: %v", gotForm)
 	}
 
-	tr := p.Client(context.Background(), tok)
-	if tr == nil || tr.Source == nil {
-		t.Fatal("expected non-nil oauth2.Transport with TokenSource")
+	client := p.Client(context.Background(), tok)
+	if client == nil || client.Timeout != defaultTimeout {
+		t.Fatalf("expected *http.Client with default timeout %v, got %+v", defaultTimeout, client)
+	}
+	tr, ok := client.Transport.(*oauth2.Transport)
+	if !ok || tr.Source == nil {
+		t.Fatalf("expected *oauth2.Transport with TokenSource, got %T", client.Transport)
+	}
+
+	// Custom oauth2.HTTPClient in ctx propagates both Timeout and Base Transport.
+	customRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	customCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: customRT,
+	})
+	customClient := p.Client(customCtx, tok)
+	if customClient.Timeout != 2*time.Second {
+		t.Fatalf("customClient.Timeout = %v, want 2s", customClient.Timeout)
+	}
+	if customClient.Transport.(*oauth2.Transport).Base == nil {
+		t.Fatal("expected customClient Transport.Base to inherit custom RoundTripper")
 	}
 
 	// Exchange error includes provider name.
@@ -106,6 +128,7 @@ oauth:
     auth_url: https://idp.example.com/auth
     token_url: https://idp.example.com/token
     redirect_url: https://app.example.com/cb/github
+    timeout: 4s
   google:
     client_id: g-id
     client_secret: g-secret
@@ -118,12 +141,14 @@ oauth:
 
 	a, err := atlas.NewE("test-oauth",
 		atlas.WithConfigPaths(dir),
+		httpclient.Pillar(),
 		Pillar(),
 	)
 	if err != nil {
 		t.Fatalf("atlas.NewE: %v", err)
 	}
 
+	hc := httpclient.Of(a)
 	mgr := Of(a)
 	if mgr.Name() != "oauth" {
 		t.Fatalf("Name = %q, want oauth", mgr.Name())
@@ -138,6 +163,15 @@ oauth:
 	p := mgr.MustGet("github")
 	if p.ProviderName() != "github" {
 		t.Fatalf("ProviderName = %q, want github", p.ProviderName())
+	}
+	if p.httpClient.Timeout != 4*time.Second {
+		t.Fatalf("github Timeout = %v, want 4s", p.httpClient.Timeout)
+	}
+	if p.httpClient.Transport != hc.Transport() {
+		t.Fatal("expected oauth provider to reuse httpclient.Pillar() Transport")
+	}
+	if c := p.Client(context.Background(), &oauth2.Token{AccessToken: "t"}); c.Timeout != 4*time.Second {
+		t.Fatalf("Client().Timeout = %v, want 4s", c.Timeout)
 	}
 
 	if _, err := mgr.Get("unknown"); err == nil {

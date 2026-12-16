@@ -89,6 +89,11 @@ func TestError_ErrorString(t *testing.T) {
 			err:  WrapT(CodeBadGateway, "error.upstream", fmt.Errorf("timeout")),
 			want: "[502] i18n:error.upstream: timeout",
 		},
+		{
+			name: "with reason",
+			err:  ErrBadRequest.WithReason("CODE_EXPIRED").WithMessage("code expired"),
+			want: "[400:CODE_EXPIRED] code expired",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,6 +146,31 @@ func TestIs(t *testing.T) {
 		e := New(CodeNotFound, "not found")
 		if Is(e, fmt.Errorf("plain")) {
 			t.Error("errors.Is should return false for non-*Error target")
+		}
+	})
+
+	t.Run("reason distinguishes errors sharing the same code", func(t *testing.T) {
+		errInvalidEmail := ErrBadRequest.WithReason("INVALID_EMAIL").WithMessage("invalid email")
+		errCodeExpired := ErrBadRequest.WithReason("CODE_EXPIRED").WithMessage("code expired")
+
+		if errInvalidEmail.Reason() != "INVALID_EMAIL" || ErrBadRequest.Reason() != "" {
+			t.Fatalf("unexpected reasons: %q / %q", errInvalidEmail.Reason(), ErrBadRequest.Reason())
+		}
+		// Both still match the general category sentinel (empty reason).
+		if !Is(errInvalidEmail, ErrBadRequest) || !Is(errCodeExpired, ErrBadRequest) {
+			t.Error("reason-scoped errors must still match category sentinel ErrBadRequest")
+		}
+		// Distinct reasons sharing CodeBadRequest must NOT match each other.
+		if Is(errInvalidEmail, errCodeExpired) {
+			t.Error("distinct reasons sharing CodeBadRequest must not match")
+		}
+		// Plain ErrBadRequest must NOT match a reason-scoped target.
+		if Is(ErrBadRequest, errCodeExpired) {
+			t.Error("unscoped sentinel must not match a reason-scoped target")
+		}
+		// Same code + same reason (even with customized message) matches.
+		if !Is(errCodeExpired.WithMessage("expired 5m ago"), errCodeExpired) {
+			t.Error("same code and reason must match")
 		}
 	})
 }

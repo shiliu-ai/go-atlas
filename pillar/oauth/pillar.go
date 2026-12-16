@@ -3,9 +3,18 @@ package oauth
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
 )
+
+// transportProvider is structurally satisfied by *httpclient.Client so oauth
+// reuses its tuned HTTP connection pool when httpclient.Pillar() is registered
+// earlier, without importing pillar/httpclient directly.
+type transportProvider interface {
+	atlas.Pillar
+	Transport() http.RoundTripper
+}
 
 // Manager manages multiple named OAuth2 providers.
 type Manager struct {
@@ -68,9 +77,14 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("oauth", &cfg); err != nil {
 		return fmt.Errorf("oauth: %w", err)
 	}
+	var sharedTransport http.RoundTripper
+	if tp, ok := atlas.TryResolve[transportProvider](core); ok {
+		sharedTransport = tp.Transport()
+	}
+
 	m.providers = make(map[string]*Provider, len(cfg))
 	for name, pc := range cfg {
-		m.providers[name] = NewProvider(name, pc)
+		m.providers[name] = newProviderWithTransport(name, pc, sharedTransport)
 	}
 	return nil
 }

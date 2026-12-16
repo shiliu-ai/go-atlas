@@ -3,9 +3,9 @@
 // Atlas organizes code into four domains (see README for details):
 //
 //	atlas/    — Core framework: config, server, lifecycle
-//	aether/   — Built-in essentials: errors, response (always available, no setup)
+//	aether/   — Built-in essentials: errors, pagination, response, validate (always available, no setup)
 //	pillar/   — Pluggable modules: auth, database, cache... (opt-in via Pillar())
-//	artifact/ — Standalone utilities: crypto, id, pagination (no framework dependency)
+//	artifact/ — Standalone utilities: crypto, id, jsonutil (zero framework dependency)
 package main
 
 import (
@@ -16,15 +16,15 @@ import (
 	// Artifact — standalone utilities, usable in any Go project.
 	"github.com/shiliu-ai/go-atlas/artifact/crypto"
 	"github.com/shiliu-ai/go-atlas/artifact/id"
-	"github.com/shiliu-ai/go-atlas/artifact/pagination"
-	"github.com/shiliu-ai/go-atlas/artifact/validate"
 
 	// Atlas core — the framework itself.
 	"github.com/shiliu-ai/go-atlas/atlas"
 
 	// Aether — built-in essentials, always available without registration.
 	"github.com/shiliu-ai/go-atlas/aether/errors"
+	"github.com/shiliu-ai/go-atlas/aether/pagination"
 	"github.com/shiliu-ai/go-atlas/aether/response"
+	"github.com/shiliu-ai/go-atlas/aether/validate"
 
 	// Pillar — pluggable infrastructure modules, registered via Pillar().
 	"github.com/shiliu-ai/go-atlas/pillar/auth"
@@ -144,7 +144,7 @@ func main() {
 
 		// Paginated list with snowflake IDs.
 		authorized.GET("/items", func(c *gin.Context) {
-			// Artifact: pagination works standalone.
+			// Aether: pagination binds and normalizes ?page=&size=.
 			pg := pagination.FromContext(c)
 
 			items := make([]gin.H, 0, pg.Size)

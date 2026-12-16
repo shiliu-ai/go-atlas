@@ -44,6 +44,7 @@ var (
 // Error is a structured error with code and message.
 type Error struct {
 	code       Code
+	reason     string
 	httpStatus int
 	message    string
 	msgKey     string
@@ -78,13 +79,18 @@ func (e *Error) Error() string {
 	if msg == "" {
 		msg = "i18n:" + e.msgKey
 	}
-	if e.cause != nil {
-		return fmt.Sprintf("[%d] %s: %v", e.code, msg, e.cause)
+	codePart := fmt.Sprintf("%d", e.code)
+	if e.reason != "" {
+		codePart = fmt.Sprintf("%d:%s", e.code, e.reason)
 	}
-	return fmt.Sprintf("[%d] %s", e.code, msg)
+	if e.cause != nil {
+		return fmt.Sprintf("[%s] %s: %v", codePart, msg, e.cause)
+	}
+	return fmt.Sprintf("[%s] %s", codePart, msg)
 }
 
 func (e *Error) Code() Code      { return e.code }
+func (e *Error) Reason() string  { return e.reason }
 func (e *Error) Message() string { return e.message }
 func (e *Error) MsgKey() string  { return e.msgKey }
 func (e *Error) MsgArgs() []any  { return e.msgArgs }
@@ -92,14 +98,28 @@ func (e *Error) HTTPStatus() int { return e.httpStatus }
 func (e *Error) Details() any    { return e.details }
 func (e *Error) Unwrap() error   { return e.cause }
 
-// Is reports whether target matches this error by business code.
-// This allows errors.Is(New(CodeNotFound, "user not found"), ErrNotFound) to return true.
+// Is reports whether target matches this error by business code and optional
+// reason. Matching against a category sentinel with no reason (e.g.
+// ErrBadRequest) succeeds for any error sharing its code, while matching
+// against a reason-scoped error requires both code and reason to match.
 func (e *Error) Is(target error) bool {
 	var t *Error
 	if As(target, &t) {
-		return e.code == t.code
+		if e.code != t.code {
+			return false
+		}
+		return t.reason == "" || e.reason == t.reason
 	}
 	return false
+}
+
+// WithReason returns a clone tagged with a machine-readable reason identifier
+// (e.g. "CODE_EXPIRED", "EMAIL_TAKEN") so distinct errors sharing the same
+// business code can be distinguished cleanly via errors.Is.
+func (e *Error) WithReason(reason string) *Error {
+	clone := *e
+	clone.reason = reason
+	return &clone
 }
 
 // WithHTTPStatus sets an explicit HTTP status code, overriding the default

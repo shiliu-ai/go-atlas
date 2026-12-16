@@ -5,6 +5,7 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strconv"
 	"sync"
@@ -41,11 +42,26 @@ return 1
 // Config configures the Redis limiter.
 type Config struct {
 	Addr      string        `mapstructure:"addr"`
+	Username  string        `mapstructure:"username"`
 	Password  string        `mapstructure:"password"`
 	DB        int           `mapstructure:"db"`
+	TLS       bool          `mapstructure:"tls"`
 	Rate      int           `mapstructure:"rate"`       // max requests per Window
 	Window    time.Duration `mapstructure:"window"`     // fixed window length
 	KeyPrefix string        `mapstructure:"key_prefix"` // default "ratelimit:"
+}
+
+func buildRedisOptions(cfg Config) *redis.Options {
+	opts := &redis.Options{
+		Addr:     cfg.Addr,
+		Username: cfg.Username,
+		Password: cfg.Password,
+		DB:       cfg.DB,
+	}
+	if cfg.TLS {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return opts
 }
 
 type limiterMetrics struct {
@@ -88,11 +104,7 @@ var _ atlas.RateLimiter = (*RedisLimiter)(nil)
 
 // Redis constructs a RedisLimiter, dialing its own client from cfg.
 func Redis(cfg Config) (*RedisLimiter, error) {
-	client := redis.NewClient(&redis.Options{
-		Addr:     cfg.Addr,
-		Password: cfg.Password,
-		DB:       cfg.DB,
-	})
+	client := redis.NewClient(buildRedisOptions(cfg))
 	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Ping(pingCtx).Err(); err != nil {

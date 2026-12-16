@@ -57,9 +57,9 @@ Atlas is organized into four domains. The names come from Greek mythology, but e
 | Domain | Name | Myth | In conventional terms | What goes here |
 |--------|------|------|-----------------------|----------------|
 | Core | **Atlas** | The Titan who holds the sky | **The framework itself** | Config, server, lifecycle, middleware engine |
-| Built-in | **Aether** | The divine air — everywhere, invisible | **Core libraries** (like `net/http` in stdlib) | errors, i18n, log, response — always available, no setup needed |
+| Built-in | **Aether** | The divine air — everywhere, invisible | **Core libraries** (like `net/http` in stdlib) | errors, i18n, log, pagination, response, validate — always available, no setup needed |
 | Extension | **Pillar** | The columns that hold up the sky | **Plugins / Modules** | auth, database, cache, storage — opt-in, with lifecycle |
-| Toolkit | **Artifact** | Divine tools forged by gods | **Utility packages** (like a `utils/` folder) | crypto, ID generation, pagination — pure functions, no framework dependency |
+| Toolkit | **Artifact** | Divine tools forged by gods | **Utility packages** (like a `utils/` folder) | crypto, ID generation, JSON helpers — pure functions, zero framework dependency |
 
 > **Rule of thumb**: if you need `atlas.New()` to use it, it's a **Pillar**. If you can use it in any Go project, it's an **Artifact**. If it's always there without importing anything extra, it's **Aether**.
 
@@ -70,7 +70,9 @@ aether/             The divine air — built-in essentials (always available)
   ├── errors        Structured error codes → HTTP status mapping
   ├── i18n          Internationalization with Accept-Language detection
   ├── log           Structured logging (slog-based)
-  └── response      Unified JSON API responses
+  ├── pagination    Page/size binding and response
+  ├── response      Unified JSON API responses
+  └── validate      Request binding with validation
 pillar/             The columns — pluggable infrastructure (opt-in via Pillar())
   ├── auth          JWT authentication (rotation, replay detection, revocation)
   ├── cache         Redis cache + distributed locks
@@ -88,9 +90,7 @@ pillar/             The columns — pluggable infrastructure (opt-in via Pillar(
 artifact/           Divine tools — standalone utilities (zero framework dependency)
   ├── crypto        Password hashing, AES-GCM encryption
   ├── id            UUID, NanoID, ShortID, NumericID, Snowflake
-  ├── jsonutil      JSON helpers
-  ├── pagination    Page/size binding and response
-  └── validate      Request binding with validation
+  └── jsonutil      JSON helpers
 ```
 
 ### Pillar Pattern
@@ -646,6 +646,7 @@ errors.ErrBadRequest        // 400
 // Fluent API
 errors.ErrNotFound.WithMessage("user not found")
 errors.ErrNotFound.WithMsgKey("error.user_not_found")
+errors.ErrBadRequest.WithReason("CODE_EXPIRED")                    // precise errors.Is matching
 errors.ErrBadRequest.WithDetails(map[string]any{"field": "email"}) // serialized to R.Data
 
 // In handlers
@@ -686,6 +687,8 @@ response.AbortErr(c, err)   // same as Err but aborts middleware chain
 ```
 
 ### Pagination
+
+Type-safe generic `pagination.Response[T]` normalizes `nil` slices to `[]` so JSON clients always receive an array:
 
 ```go
 authorized.GET("/users", func(c *gin.Context) {
@@ -812,7 +815,7 @@ telemetry:
     exemplars: true               # metric → trace correlation
 ```
 
-HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. End-to-end client spans and metrics also cover outbound HTTP (`httpclient` / `serviceclient`), GORM SQL queries + DB connection pools (`database`), and Redis commands/pipelines + pool stats (`cache`); every API response includes `trace_id` for end-to-end debugging.
+HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. End-to-end spans and metrics also cover outbound HTTP (`httpclient` / `serviceclient`), GORM SQL queries + DB connection pools (`database`), Redis commands/pipelines + pool stats (`cache`), and scheduled cron jobs (`scheduler`); every API response includes `trace_id` for end-to-end debugging.
 
 For extension points (custom Views, extra Resource attributes, shared Prometheus registry, opt-out of OTel globals) see [`pillar/telemetry/README.md`](pillar/telemetry/README.md).
 

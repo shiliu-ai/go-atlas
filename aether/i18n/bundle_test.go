@@ -67,40 +67,32 @@ func TestBundle_Lookup_UnknownLangFallsBackToDefault(t *testing.T) {
 	}
 }
 
-func TestBundle_TLookup_MatchesVariantToRegistered(t *testing.T) {
-	// Only register a regional English variant. TLookup on plain English
-	// should resolve to it via the matcher; Lookup on plain English would
-	// miss and fall back to the default-language map (same one here, so
-	// both paths resolve — we use BritishEnglish to make the test
-	// meaningful).
+func TestBundle_Lookup_MatchesVariantToRegistered(t *testing.T) {
 	b := NewBundle(language.English)
 	b.Register(language.BritishEnglish, map[string]string{
 		"colour": "colour",
 	})
 
-	// TLookup negotiates — en-GB wins for a British-specific query even
-	// when only en-GB is registered.
-	msg, found := b.TLookup(language.BritishEnglish, "colour")
+	msg, found := b.Lookup(language.BritishEnglish, "colour")
 	if !found {
-		t.Fatalf("TLookup(en-GB) found=false, want true")
+		t.Fatalf("Lookup(en-GB) found=false, want true")
 	}
 	if msg != "colour" {
 		t.Errorf("msg = %q, want %q", msg, "colour")
 	}
 }
 
-func TestBundle_Translate_MissingKeyEchoesKey(t *testing.T) {
-	// Backwards-compat: Translate still returns the key itself when missing.
+func TestBundle_T_MissingKeyEchoesKey(t *testing.T) {
 	b := newTestBundle(t)
-	got := b.Translate(language.English, "missing.key")
+	got := b.T(language.English, "missing.key")
 	if got != "missing.key" {
-		t.Errorf("Translate = %q, want key echo", got)
+		t.Errorf("T = %q, want key echo", got)
 	}
 }
 
-func TestBundle_Translate_AppliesArgs(t *testing.T) {
+func TestBundle_T_AppliesArgs(t *testing.T) {
 	b := newTestBundle(t)
-	got := b.Translate(language.English, "greeting", "world")
+	got := b.T(language.English, "greeting", "world")
 	if got != "Hello, world" {
 		t.Errorf("got %q, want %q", got, "Hello, world")
 	}
@@ -149,8 +141,8 @@ func TestBundle_Match_RegionalTagResolvesToRegisteredKey(t *testing.T) {
 	if got := b.Match(zhCN); got != language.SimplifiedChinese {
 		t.Fatalf("Match(zh-CN) = %v, want %v", got, language.SimplifiedChinese)
 	}
-	msg, found := b.TLookup(zhCN, MsgOK)
+	msg, found := b.Lookup(zhCN, MsgOK)
 	if !found || msg != "成功" {
-		t.Fatalf("TLookup(zh-CN, MsgOK) = (%q, %v), want (\"成功\", true)", msg, found)
+		t.Fatalf("Lookup(zh-CN, MsgOK) = (%q, %v), want (\"成功\", true)", msg, found)
 	}
 }

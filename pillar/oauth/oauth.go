@@ -3,28 +3,42 @@ package oauth
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"time"
 
 	"golang.org/x/oauth2"
 )
 
+const defaultTimeout = 10 * time.Second
+
 // ProviderConfig holds OAuth2 provider configuration.
 type ProviderConfig struct {
-	ClientID     string   `mapstructure:"client_id"`
-	ClientSecret string   `mapstructure:"client_secret"`
-	RedirectURL  string   `mapstructure:"redirect_url"`
-	AuthURL      string   `mapstructure:"auth_url"`
-	TokenURL     string   `mapstructure:"token_url"`
-	Scopes       []string `mapstructure:"scopes"`
+	ClientID     string        `mapstructure:"client_id"`
+	ClientSecret string        `mapstructure:"client_secret"`
+	RedirectURL  string        `mapstructure:"redirect_url"`
+	AuthURL      string        `mapstructure:"auth_url"`
+	TokenURL     string        `mapstructure:"token_url"`
+	Scopes       []string      `mapstructure:"scopes"`
+	Timeout      time.Duration `mapstructure:"timeout"` // Default: 10s
 }
 
 // Provider wraps an OAuth2 config for a specific identity provider.
 type Provider struct {
-	name   string
-	config oauth2.Config
+	name       string
+	config     oauth2.Config
+	httpClient *http.Client
 }
 
-// NewProvider creates an OAuth2 provider.
+// NewProvider creates an OAuth2 provider with a bounded HTTP timeout (default 10s).
 func NewProvider(name string, cfg ProviderConfig) *Provider {
+	return newProviderWithTransport(name, cfg, nil)
+}
+
+func newProviderWithTransport(name string, cfg ProviderConfig, transport http.RoundTripper) *Provider {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
 	return &Provider{
 		name: name,
 		config: oauth2.Config{
@@ -36,6 +50,10 @@ func NewProvider(name string, cfg ProviderConfig) *Provider {
 				TokenURL: cfg.TokenURL,
 			},
 			Scopes: cfg.Scopes,
+		},
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
 		},
 	}
 }
@@ -49,7 +67,16 @@ func (p *Provider) AuthCodeURL(state string, opts ...oauth2.AuthCodeOption) stri
 // oauth2.SetAuthURLParam("redirect_uri", uri) when the caller used a
 // callback URL different from the configured RedirectURL — RFC 6749 §4.1.3
 // requires the redirect_uri sent here to match the one used in authorize.
+//
+// Uses the provider's timeout-bounded HTTP client unless the caller already
+// injected a custom client via oauth2.HTTPClient in ctx.
 func (p *Provider) Exchange(ctx context.Context, code string, opts ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(oauth2.HTTPClient) == nil && p.httpClient != nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, p.httpClient)
+	}
 	token, err := p.config.Exchange(ctx, code, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("oauth: %s exchange: %w", p.name, err)
@@ -57,10 +84,37 @@ func (p *Provider) Exchange(ctx context.Context, code string, opts ...oauth2.Aut
 	return token, nil
 }
 
-// Client returns an HTTP client with the given token for making authenticated API calls.
-func (p *Provider) Client(ctx context.Context, token *oauth2.Token) *oauth2.Transport {
-	return &oauth2.Transport{
-		Source: p.config.TokenSource(ctx, token),
+// Client returns a ready-to-use *http.Client authenticated with token,
+// inheriting the provider's configured timeout and shared HTTP transport
+// (or honoring a custom *http.Client injected via oauth2.HTTPClient in ctx).
+func (p *Provider) Client(ctx context.Context, token *oauth2.Token) *http.Client {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := defaultTimeout
+	var base http.RoundTripper
+	if p.httpClient != nil {
+		if p.httpClient.Timeout > 0 {
+			timeout = p.httpClient.Timeout
+		}
+		base = p.httpClient.Transport
+	}
+	if custom, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && custom != nil {
+		if custom.Timeout > 0 {
+			timeout = custom.Timeout
+		}
+		if custom.Transport != nil {
+			base = custom.Transport
+		}
+	} else if p.httpClient != nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, p.httpClient)
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &oauth2.Transport{
+			Source: p.config.TokenSource(ctx, token),
+			Base:   base,
+		},
 	}
 }
 
