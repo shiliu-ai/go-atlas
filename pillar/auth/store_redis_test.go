@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -79,7 +80,7 @@ func TestRedisStore_ConsumeRefresh(t *testing.T) {
 	}
 
 	replayed, err := store.ConsumeRefresh(ctx, "jti-1")
-	if !isSentinel(err, ErrRefreshReused) {
+	if !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("second consume = %v, want ErrRefreshReused", err)
 	}
 	if replayed.FamilyID != "fam-1" {
@@ -89,7 +90,7 @@ func TestRedisStore_ConsumeRefresh(t *testing.T) {
 		t.Fatalf("replayed record UsedAt = %v, want the first consume time", replayed.UsedAt)
 	}
 
-	if _, err := store.ConsumeRefresh(ctx, "never-issued"); !isSentinel(err, ErrRefreshUnknown) {
+	if _, err := store.ConsumeRefresh(ctx, "never-issued"); !errors.Is(err, ErrRefreshUnknown) {
 		t.Fatalf("consume of an unissued jti = %v, want ErrRefreshUnknown", err)
 	}
 
@@ -189,7 +190,7 @@ func TestRedisStore_ConcurrentConsume(t *testing.T) {
 			switch {
 			case err == nil:
 				success++
-			case isSentinel(err, ErrRefreshReused):
+			case errors.Is(err, ErrRefreshReused):
 				reused++
 			default:
 				t.Errorf("unexpected consume error: %v", err)
@@ -223,10 +224,10 @@ func TestRedisStore_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+	if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("replay = %v, want ErrRefreshReused", err)
 	}
-	if _, err := j.Refresh(ctx, second.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, second.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh after reuse detection = %v, want ErrTokenRevoked", err)
 	}
 }

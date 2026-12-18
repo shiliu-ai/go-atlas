@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -76,10 +77,10 @@ func TestPillar_NoStoreIsStateless(t *testing.T) {
 		t.Fatalf("store = %T, want nil with no driver configured", j.store)
 	}
 	ctx := context.Background()
-	if _, err := j.Refresh(ctx, "irrelevant"); !isSentinel(err, ErrNoStore) {
+	if _, err := j.Refresh(ctx, "irrelevant"); !errors.Is(err, ErrNoStore) {
 		t.Fatalf("Refresh without a store = %v, want ErrNoStore", err)
 	}
-	if err := j.RevokeAll(ctx, "u1"); !isSentinel(err, ErrNoStore) {
+	if err := j.RevokeAll(ctx, "u1"); !errors.Is(err, ErrNoStore) {
 		t.Fatalf("RevokeAll without a store = %v, want ErrNoStore", err)
 	}
 	// Tokens still work; only the stateful half is off.

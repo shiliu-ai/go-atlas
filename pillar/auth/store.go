@@ -15,27 +15,27 @@ import (
 var (
 	// ErrRefreshUnknown means the token was never issued, has already
 	// expired out of the Store, or belongs to a session that was revoked.
-	ErrRefreshUnknown = aerrors.New(aerrors.CodeUnauthorized, "refresh token is not recognized")
+	ErrRefreshUnknown = aerrors.New(aerrors.CodeUnauthorized, "refresh token is not recognized").WithReason("REFRESH_UNKNOWN")
 	// ErrRefreshReused means a refresh token was presented twice. The
 	// first use rotated it away, so a second use is either a stolen token
 	// or a client that failed to persist the rotation — both are handled
 	// by revoking the whole family.
-	ErrRefreshReused = aerrors.New(aerrors.CodeUnauthorized, "refresh token has already been used")
+	ErrRefreshReused = aerrors.New(aerrors.CodeUnauthorized, "refresh token has already been used").WithReason("REFRESH_REUSED")
 	// ErrTokenRevoked means the session or the user's tokens were revoked.
-	ErrTokenRevoked = aerrors.New(aerrors.CodeUnauthorized, "token has been revoked")
+	ErrTokenRevoked = aerrors.New(aerrors.CodeUnauthorized, "token has been revoked").WithReason("TOKEN_REVOKED")
 	// ErrSessionExpired means the token family reached RefreshAbsoluteExpire.
-	ErrSessionExpired = aerrors.New(aerrors.CodeUnauthorized, "session has expired, re-authentication required")
+	ErrSessionExpired = aerrors.New(aerrors.CodeUnauthorized, "session has expired, re-authentication required").WithReason("SESSION_EXPIRED")
 	// ErrClientUnregistered means the session was opened under a client
 	// that no longer has an entry under auth.clients — it was removed or
 	// renamed. The session cannot be rotated on a policy that is gone, and
 	// resolving it to the defaults would silently move it onto a window it
 	// was configured out of, so the client re-authenticates instead.
-	ErrClientUnregistered = aerrors.New(aerrors.CodeUnauthorized, "session client is no longer configured, re-authentication required")
+	ErrClientUnregistered = aerrors.New(aerrors.CodeUnauthorized, "session client is no longer configured, re-authentication required").WithReason("CLIENT_UNREGISTERED")
 	// ErrNoStore means refresh rotation or revocation was attempted
 	// without a Store configured on the auth Pillar.
-	ErrNoStore = aerrors.New(aerrors.CodeInternal, "auth: no token store configured")
+	ErrNoStore = aerrors.New(aerrors.CodeInternal, "auth: no token store configured").WithReason("NO_STORE")
 	// ErrStoreUnavailable means the Store could not be reached.
-	ErrStoreUnavailable = aerrors.New(aerrors.CodeServiceUnavail, "authentication store unavailable")
+	ErrStoreUnavailable = aerrors.New(aerrors.CodeServiceUnavail, "authentication store unavailable").WithReason("STORE_UNAVAILABLE")
 )
 
 // RefreshRecord is the server-side state for one issued refresh token.

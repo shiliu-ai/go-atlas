@@ -269,10 +269,10 @@ func TestTokenTypeSeparation(t *testing.T) {
 		t.Fatalf("generate pair: %v", err)
 	}
 
-	if _, err := j.ParseAccess(pair.RefreshToken); !isSentinel(err, ErrTokenWrongType) {
+	if _, err := j.ParseAccess(pair.RefreshToken); !errors.Is(err, ErrTokenWrongType) {
 		t.Fatalf("ParseAccess(refresh token) = %v, want ErrTokenWrongType", err)
 	}
-	if _, err := j.ParseRefresh(pair.AccessToken); !isSentinel(err, ErrTokenWrongType) {
+	if _, err := j.ParseRefresh(pair.AccessToken); !errors.Is(err, ErrTokenWrongType) {
 		t.Fatalf("ParseRefresh(access token) = %v, want ErrTokenWrongType", err)
 	}
 

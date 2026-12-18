@@ -2,6 +2,7 @@ package snowflake
 
 import (
 	"context"
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,5 +56,26 @@ func TestConfigValidate_AllowsInjectedClientWithoutRedisAddr(t *testing.T) {
 	}
 	if err := cfg.validate(false); err == nil {
 		t.Fatal("validate(false) accepted config without redis.addr or worker_id")
+	}
+}
+
+func TestBuildRedisOptions_TLSAndACL(t *testing.T) {
+	opts := buildRedisOptions(RedisConfig{
+		Addr:     "redis.example.com:6380",
+		Username: "sf-user",
+		Password: "secret",
+		DB:       4,
+		TLS:      true,
+	})
+	if opts.Addr != "redis.example.com:6380" || opts.Username != "sf-user" || opts.Password != "secret" || opts.DB != 4 {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if opts.TLSConfig == nil || opts.TLSConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2+ config, got %+v", opts.TLSConfig)
+	}
+
+	plain := buildRedisOptions(RedisConfig{Addr: "127.0.0.1:6379"})
+	if plain.TLSConfig != nil {
+		t.Fatal("expected nil TLSConfig when TLS=false")
 	}
 }

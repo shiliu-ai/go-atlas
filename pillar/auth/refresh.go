@@ -85,7 +85,7 @@ func (j *JWT) Refresh(ctx context.Context, refreshToken string) (*TokenPair, err
 
 	rec, err := j.store.ConsumeRefresh(ctx, claims.ID)
 	switch {
-	case isSentinel(err, ErrRefreshReused):
+	case errors.Is(err, ErrRefreshReused):
 		if !j.withinReuseGrace(rec, time.Now()) {
 			j.revokeFamilyOnReuse(ctx, rec)
 			return nil, ErrRefreshReused
@@ -100,7 +100,7 @@ func (j *JWT) Refresh(ctx context.Context, refreshToken string) (*TokenPair, err
 				log.F("jti", rec.JTI),
 				log.F("since_first_use_ms", time.Since(rec.UsedAt).Milliseconds()))
 		}
-	case isSentinel(err, ErrRefreshUnknown):
+	case errors.Is(err, ErrRefreshUnknown):
 		return nil, ErrRefreshUnknown
 	case err != nil:
 		return nil, err
@@ -266,22 +266,4 @@ func revokedByCutoff(issuedAt, cutoff time.Time) bool {
 		return false
 	}
 	return !issuedAt.After(cutoff)
-}
-
-// isSentinel reports whether err is exactly target, looking through
-// wrapping.
-//
-// This deliberately avoids errors.Is: aether/errors compares by business
-// code, so errors.Is(ErrRefreshUnknown, ErrRefreshReused) is true — both
-// are CodeUnauthorized. That behaviour is useful at the response layer and
-// useless for control flow here, where telling an unrecognized token apart
-// from a replayed one decides whether a session gets torn down.
-func isSentinel(err, target error) bool {
-	for err != nil {
-		if err == target {
-			return true
-		}
-		err = errors.Unwrap(err)
-	}
-	return false
 }

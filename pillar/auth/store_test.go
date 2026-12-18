@@ -2,9 +2,13 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"sync"
 	"testing"
 	"time"
+
+	aerrors "github.com/shiliu-ai/go-atlas/aether/errors"
 )
 
 // TestMemoryStore_ConsumeRefresh covers the three verdicts the refresh
@@ -38,17 +42,17 @@ func TestMemoryStore_ConsumeRefresh(t *testing.T) {
 	// The record survives consumption, flagged, because the family id is
 	// exactly what the caller needs to revoke the session.
 	replayed, err := store.ConsumeRefresh(ctx, "jti-1")
-	if !isSentinel(err, ErrRefreshReused) {
+	if !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("second consume = %v, want ErrRefreshReused", err)
 	}
 	if replayed.FamilyID != "fam-1" {
 		t.Fatalf("replayed record lost its family id: %+v", replayed)
 	}
-	if _, err := store.ConsumeRefresh(ctx, "jti-1"); !isSentinel(err, ErrRefreshReused) {
+	if _, err := store.ConsumeRefresh(ctx, "jti-1"); !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("third consume = %v, want ErrRefreshReused", err)
 	}
 
-	if _, err := store.ConsumeRefresh(ctx, "never-issued"); !isSentinel(err, ErrRefreshUnknown) {
+	if _, err := store.ConsumeRefresh(ctx, "never-issued"); !errors.Is(err, ErrRefreshUnknown) {
 		t.Fatalf("consume of an unissued jti = %v, want ErrRefreshUnknown", err)
 	}
 }
@@ -67,7 +71,7 @@ func TestMemoryStore_ExpiredRecordIsUnknown(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	if _, err := store.ConsumeRefresh(ctx, "jti-old"); !isSentinel(err, ErrRefreshUnknown) {
+	if _, err := store.ConsumeRefresh(ctx, "jti-old"); !errors.Is(err, ErrRefreshUnknown) {
 		t.Fatalf("consume of an expired record = %v, want ErrRefreshUnknown", err)
 	}
 }
@@ -204,20 +208,26 @@ func TestRevokedByCutoff(t *testing.T) {
 	}
 }
 
-// TestIsSentinel documents why the package does not use errors.Is for
-// these comparisons: aether/errors matches on the business code, so every
-// CodeUnauthorized error would look like every other one.
-func TestIsSentinel(t *testing.T) {
-	if !isSentinel(ErrRefreshReused, ErrRefreshReused) {
+// TestSentinelErrors_DistinctWithErrorsIs verifies that auth sentinel errors
+// carry distinct Reason tags so standard errors.Is tells them apart even when
+// they share CodeUnauthorized, while still matching aerrors.ErrUnauthorized.
+func TestSentinelErrors_DistinctWithErrorsIs(t *testing.T) {
+	if !errors.Is(ErrRefreshReused, ErrRefreshReused) {
 		t.Fatal("a sentinel did not match itself")
 	}
-	if isSentinel(ErrRefreshUnknown, ErrRefreshReused) {
+	if errors.Is(ErrRefreshUnknown, ErrRefreshReused) {
 		t.Fatal("two distinct sentinels matched; control flow would misfire")
 	}
-	if !isSentinel(wrapped{ErrRefreshReused}, ErrRefreshReused) {
+	if errors.Is(ErrTokenRevoked, ErrSessionExpired) {
+		t.Fatal("ErrTokenRevoked matched ErrSessionExpired")
+	}
+	if !errors.Is(ErrRefreshReused, aerrors.ErrUnauthorized) {
+		t.Fatal("reason-scoped auth sentinel must still match aerrors.ErrUnauthorized")
+	}
+	if !errors.Is(wrapped{ErrRefreshReused}, ErrRefreshReused) {
 		t.Fatal("a wrapped sentinel did not match")
 	}
-	if isSentinel(nil, ErrRefreshReused) {
+	if errors.Is(nil, ErrRefreshReused) {
 		t.Fatal("nil matched a sentinel")
 	}
 }
@@ -299,4 +309,25 @@ func TestBuildStore(t *testing.T) {
 			t.Fatalf("key prefix = %q, want the configured one", rs.prefix)
 		}
 	})
+}
+
+func TestBuildStoreRedisOptions_TLSAndACL(t *testing.T) {
+	opts := buildStoreRedisOptions(StoreConfig{
+		Addr:     "redis.example.com:6380",
+		Username: "auth-user",
+		Password: "secret",
+		DB:       1,
+		TLS:      true,
+	})
+	if opts.Addr != "redis.example.com:6380" || opts.Username != "auth-user" || opts.Password != "secret" || opts.DB != 1 {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if opts.TLSConfig == nil || opts.TLSConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2+ config, got %+v", opts.TLSConfig)
+	}
+
+	plain := buildStoreRedisOptions(StoreConfig{Addr: "127.0.0.1:6379"})
+	if plain.TLSConfig != nil {
+		t.Fatal("expected nil TLSConfig when TLS=false")
+	}
 }

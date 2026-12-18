@@ -36,8 +36,10 @@ var ErrUnavailable = errors.New("snowflake: worker ID lease lost, generation una
 // RedisConfig configures the Redis backend used for automatic allocation.
 type RedisConfig struct {
 	Addr     string `mapstructure:"addr"`
+	Username string `mapstructure:"username"`
 	Password string `mapstructure:"password"`
 	DB       int    `mapstructure:"db"`
+	TLS      bool   `mapstructure:"tls"`
 }
 
 // Config configures the snowflake Pillar.

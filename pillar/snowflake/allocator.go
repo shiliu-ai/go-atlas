@@ -2,6 +2,7 @@ package snowflake
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -62,18 +63,31 @@ type redisAllocator struct {
 	key        string // set once acquired
 }
 
+const redisPingTimeout = 5 * time.Second
+
+func buildRedisOptions(cfg RedisConfig) *redis.Options {
+	opts := &redis.Options{
+		Addr:     cfg.Addr,
+		Username: cfg.Username,
+		Password: cfg.Password,
+		DB:       cfg.DB,
+	}
+	if cfg.TLS {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return opts
+}
+
 // newRedisAllocator builds a Redis-backed allocator. When client is nil it dials
 // its own from cfg (and owns/closes it); when a client is injected it reuses that
 // pool and leaves closing to the owner.
 func newRedisAllocator(cfg Config, client *redis.Client) (*redisAllocator, error) {
 	ownsClient := false
 	if client == nil {
-		client = redis.NewClient(&redis.Options{
-			Addr:     cfg.Redis.Addr,
-			Password: cfg.Redis.Password,
-			DB:       cfg.Redis.DB,
-		})
-		if err := client.Ping(context.Background()).Err(); err != nil {
+		client = redis.NewClient(buildRedisOptions(cfg.Redis))
+		pingCtx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
+		defer cancel()
+		if err := client.Ping(pingCtx).Err(); err != nil {
 			_ = client.Close()
 			return nil, fmt.Errorf("snowflake: redis ping: %w", err)
 		}

@@ -37,7 +37,7 @@ func NewTencent(cfg TencentConfig) (Email, error) {
 }
 
 func (t *TencentEmail) Send(ctx context.Context, req *SendRequest) error {
-	if len(req.To) == 0 {
+	if req == nil || len(req.To) == 0 {
 		return ErrInvalidRecipient
 	}
 

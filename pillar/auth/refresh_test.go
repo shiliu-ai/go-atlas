@@ -39,17 +39,17 @@ func TestRefreshRotation(t *testing.T) {
 
 	// The rotated-away token is spent. Presenting it again is the replay
 	// signal.
-	if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+	if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("replay of a spent token = %v, want ErrRefreshReused", err)
 	}
 
 	// Reuse detection takes the session down, so the token the legitimate
 	// client holds stops working too — that is the intended blast radius:
 	// nobody keeps the session, everybody re-authenticates.
-	if _, err := j.Refresh(ctx, second.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, second.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh after reuse detection = %v, want ErrTokenRevoked", err)
 	}
-	if err := j.checkRevocation(ctx, mustParseAccess(t, j, second.AccessToken)); !isSentinel(err, ErrTokenRevoked) {
+	if err := j.checkRevocation(ctx, mustParseAccess(t, j, second.AccessToken)); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("access token of a revoked session = %v, want ErrTokenRevoked", err)
 	}
 }
@@ -91,7 +91,7 @@ func TestRefresh_Rejections(t *testing.T) {
 	}
 
 	t.Run("access token", func(t *testing.T) {
-		if _, err := j.Refresh(ctx, pair.AccessToken); !isSentinel(err, ErrTokenWrongType) {
+		if _, err := j.Refresh(ctx, pair.AccessToken); !errors.Is(err, ErrTokenWrongType) {
 			t.Fatalf("Refresh(access token) = %v, want ErrTokenWrongType", err)
 		}
 	})
@@ -104,14 +104,14 @@ func TestRefresh_Rejections(t *testing.T) {
 		if err != nil {
 			t.Fatalf("generate pair: %v", err)
 		}
-		if _, err := j.Refresh(ctx, orphan.RefreshToken); !isSentinel(err, ErrRefreshUnknown) {
+		if _, err := j.Refresh(ctx, orphan.RefreshToken); !errors.Is(err, ErrRefreshUnknown) {
 			t.Fatalf("Refresh(unknown token) = %v, want ErrRefreshUnknown", err)
 		}
 	})
 
 	t.Run("no store configured", func(t *testing.T) {
 		stateless := newTestJWT(t)
-		if _, err := stateless.Refresh(ctx, pair.RefreshToken); !isSentinel(err, ErrNoStore) {
+		if _, err := stateless.Refresh(ctx, pair.RefreshToken); !errors.Is(err, ErrNoStore) {
 			t.Fatalf("Refresh without a store = %v, want ErrNoStore", err)
 		}
 	})
@@ -135,12 +135,12 @@ func TestLogout(t *testing.T) {
 		t.Fatalf("logout: %v", err)
 	}
 
-	if _, err := j.Refresh(ctx, phone.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, phone.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh after logout = %v, want ErrTokenRevoked", err)
 	}
 	// Logout must reach the access token too, or "sign out" leaves a
 	// working credential behind for the rest of its lifetime.
-	if err := j.checkRevocation(ctx, mustParseAccess(t, j, phone.AccessToken)); !isSentinel(err, ErrTokenRevoked) {
+	if err := j.checkRevocation(ctx, mustParseAccess(t, j, phone.AccessToken)); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("access token after logout = %v, want ErrTokenRevoked", err)
 	}
 
@@ -173,10 +173,10 @@ func TestRevokeAll(t *testing.T) {
 	}
 
 	for name, pair := range map[string]*TokenPair{"phone": phone, "laptop": laptop} {
-		if _, err := j.Refresh(ctx, pair.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+		if _, err := j.Refresh(ctx, pair.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 			t.Fatalf("%s refresh after revoke-all = %v, want ErrTokenRevoked", name, err)
 		}
-		if err := j.checkRevocation(ctx, mustParseAccess(t, j, pair.AccessToken)); !isSentinel(err, ErrTokenRevoked) {
+		if err := j.checkRevocation(ctx, mustParseAccess(t, j, pair.AccessToken)); !errors.Is(err, ErrTokenRevoked) {
 			t.Fatalf("%s access token after revoke-all = %v, want ErrTokenRevoked", name, err)
 		}
 	}
@@ -216,7 +216,7 @@ func TestRefreshAbsoluteExpire(t *testing.T) {
 
 	// Once the family is past its deadline no further pair can be minted.
 	stale := time.Now().Add(-time.Hour)
-	if _, err := j.issuePair(ctx, "u1", nil, j.policies.def, "fam", stale, time.Now()); !isSentinel(err, ErrSessionExpired) {
+	if _, err := j.issuePair(ctx, "u1", nil, j.policies.def, "fam", stale, time.Now()); !errors.Is(err, ErrSessionExpired) {
 		t.Fatalf("issuePair for an expired family = %v, want ErrSessionExpired", err)
 	}
 
@@ -344,13 +344,13 @@ func TestReplayDoesNotAmplifyLoaderCalls(t *testing.T) {
 	if _, err := j.Refresh(ctx, first.RefreshToken); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+	if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("first replay = %v, want ErrRefreshReused", err)
 	}
 
 	before := loaderCalls
 	for range 10 {
-		if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+		if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 			t.Fatalf("replay of a revoked session = %v, want ErrTokenRevoked", err)
 		}
 	}
@@ -375,7 +375,7 @@ func TestRefresh_RevokedDuringLoad(t *testing.T) {
 	j.loader = func(ctx context.Context, userID string) (map[string]any, error) {
 		return nil, j.RevokeAll(ctx, userID)
 	}
-	if _, err := j.Refresh(ctx, pair.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, pair.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh revoked mid-flight = %v, want ErrTokenRevoked", err)
 	}
 }
@@ -409,7 +409,7 @@ func TestConcurrentRefresh(t *testing.T) {
 			switch {
 			case err == nil:
 				success++
-			case isSentinel(err, ErrRefreshReused), isSentinel(err, ErrTokenRevoked):
+			case errors.Is(err, ErrRefreshReused), errors.Is(err, ErrTokenRevoked):
 				reused++
 			default:
 				t.Errorf("unexpected refresh error: %v", err)
@@ -495,10 +495,10 @@ func TestRefreshReuseGrace(t *testing.T) {
 		store.refresh[jti] = e
 		store.mu.Unlock()
 
-		if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+		if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrRefreshReused) {
 			t.Fatalf("reuse past grace = %v, want ErrRefreshReused", err)
 		}
-		if _, err := j.Refresh(ctx, second.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+		if _, err := j.Refresh(ctx, second.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 			t.Fatalf("refresh after reuse past grace = %v, want ErrTokenRevoked", err)
 		}
 	})
@@ -512,7 +512,7 @@ func TestRefreshReuseGrace(t *testing.T) {
 		if _, err := j.Refresh(ctx, first.RefreshToken); err != nil {
 			t.Fatalf("first refresh: %v", err)
 		}
-		if _, err := j.Refresh(ctx, first.RefreshToken); !isSentinel(err, ErrRefreshReused) {
+		if _, err := j.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrRefreshReused) {
 			t.Fatalf("reuse with grace off = %v, want ErrRefreshReused", err)
 		}
 	})

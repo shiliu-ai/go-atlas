@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,7 @@ func TestClientPolicy_RevokedCLISessionStaysRevoked(t *testing.T) {
 	if err := j.Logout(ctx, pair.RefreshToken); err != nil {
 		t.Fatalf("logout: %v", err)
 	}
-	if _, err := j.Refresh(ctx, pair.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, pair.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh after logout = %v, want ErrTokenRevoked", err)
 	}
 

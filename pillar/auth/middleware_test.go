@@ -141,7 +141,7 @@ func TestMiddleware_RevocationCheckDisabled(t *testing.T) {
 		t.Fatalf("status = %d, want 200 with revocation checks off", code)
 	}
 	// Refresh still consults the store, so the session cannot be renewed.
-	if _, err := j.Refresh(ctx, pair.RefreshToken); !isSentinel(err, ErrTokenRevoked) {
+	if _, err := j.Refresh(ctx, pair.RefreshToken); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("refresh = %v, want ErrTokenRevoked", err)
 	}
 }

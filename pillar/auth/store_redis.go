@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,12 +275,29 @@ type StoreConfig struct {
 	Driver string `mapstructure:"driver"`
 	// Addr is the Redis address, e.g. "127.0.0.1:6379".
 	Addr string `mapstructure:"addr"`
+	// Username is the Redis 6+ ACL username, if any.
+	Username string `mapstructure:"username"`
 	// Password is the Redis password, if any.
 	Password string `mapstructure:"password"`
 	// DB is the Redis database index.
 	DB int `mapstructure:"db"`
+	// TLS enables TLS 1.2+ for managed cloud Redis instances.
+	TLS bool `mapstructure:"tls"`
 	// KeyPrefix overrides the Redis key namespace.
 	KeyPrefix string `mapstructure:"key_prefix"`
+}
+
+func buildStoreRedisOptions(cfg StoreConfig) *redis.Options {
+	opts := &redis.Options{
+		Addr:     cfg.Addr,
+		Username: cfg.Username,
+		Password: cfg.Password,
+		DB:       cfg.DB,
+	}
+	if cfg.TLS {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return opts
 }
 
 // buildStore constructs the configured Store. The returned client is
@@ -296,11 +314,7 @@ func buildStore(cfg StoreConfig) (Store, *redis.Client, error) {
 		if cfg.Addr == "" {
 			return nil, nil, fmt.Errorf("auth: store.addr is required for the %q driver", StoreDriverRedis)
 		}
-		client := redis.NewClient(&redis.Options{
-			Addr:     cfg.Addr,
-			Password: cfg.Password,
-			DB:       cfg.DB,
-		})
+		client := redis.NewClient(buildStoreRedisOptions(cfg))
 		// Fail at startup rather than on the first login, and bound how
 		// long a wrong address can stall it.
 		ctx, cancel := context.WithTimeout(context.Background(), storePingTimeout)

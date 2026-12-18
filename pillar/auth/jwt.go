@@ -29,14 +29,14 @@ const (
 // sentinels (jwt.ErrTokenExpired etc.) — they are preserved in the cause
 // chain.
 var (
-	ErrTokenMissing   = aerrors.New(aerrors.CodeUnauthorized, "missing authorization token")
-	ErrTokenInvalid   = aerrors.New(aerrors.CodeUnauthorized, "invalid or expired token")
-	ErrTokenWrongType = aerrors.New(aerrors.CodeUnauthorized, "token is not valid for this operation")
+	ErrTokenMissing   = aerrors.New(aerrors.CodeUnauthorized, "missing authorization token").WithReason("TOKEN_MISSING")
+	ErrTokenInvalid   = aerrors.New(aerrors.CodeUnauthorized, "invalid or expired token").WithReason("TOKEN_INVALID")
+	ErrTokenWrongType = aerrors.New(aerrors.CodeUnauthorized, "token is not valid for this operation").WithReason("TOKEN_WRONG_TYPE")
 	// ErrNoSigningKey means this instance holds only verification material.
 	// A service configured with a public key alone validates tokens minted
 	// elsewhere and cannot issue its own — which is the point of using an
 	// asymmetric algorithm in the first place.
-	ErrNoSigningKey = aerrors.New(aerrors.CodeInternal, "auth: no private key configured, this instance can only verify tokens")
+	ErrNoSigningKey = aerrors.New(aerrors.CodeInternal, "auth: no private key configured, this instance can only verify tokens").WithReason("NO_SIGNING_KEY")
 )
 
 // Config holds JWT configuration.
