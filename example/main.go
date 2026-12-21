@@ -80,7 +80,7 @@ func main() {
 		}
 		v1.POST("/login", func(c *gin.Context) {
 			var req LoginReq
-			// Artifact: validate works standalone.
+			// Aether: validate binds and returns localized field errors.
 			if !validate.BindJSON(c, &req) {
 				return
 			}

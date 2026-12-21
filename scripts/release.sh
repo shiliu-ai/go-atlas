@@ -66,7 +66,7 @@ fi
 echo "==> Checking sub-module go.mod alignment -> ${VERSION}"
 NEEDS_BUMP=()
 for sub in "${SUBMODULES[@]}"; do
-  current="$(awk -v m="$ROOT_MOD" '$1 == m { print $2 }' "${sub}/go.mod")"
+  current="$(awk -v m="$ROOT_MOD" '$1 == m && $2 ~ /^v/ { print $2 }' "${sub}/go.mod")"
   if [[ "$current" != "$VERSION" ]]; then
     NEEDS_BUMP+=("$sub ($current -> $VERSION)")
   fi
@@ -93,10 +93,11 @@ if [[ ${#NEEDS_BUMP[@]} -gt 0 ]]; then
   done
 fi
 
-echo "==> Running go vet and go test -race across all modules"
+echo "==> Running go vet, go build, and go test -race across all modules"
 for mod in . "${SUBMODULES[@]}"; do
   echo "  -> $mod"
   go -C "$mod" vet ./...
+  go -C "$mod" build ./...
   go -C "$mod" test -race -count=1 ./...
 done
 

@@ -66,8 +66,10 @@ auth:
     # running more than one instance.
     driver: "memory"             # redis | memory | none (default)
     # addr: "127.0.0.1:6379"
+    # username: ""
     # password: ""
     # db: 0
+    # tls: false
     # key_prefix: "atlas:auth:"
   # leeway: 30s                   # tolerated clock drift between hosts
   # refresh_reuse_grace: 30s      # re-presenting a spent refresh token within this window (two tabs, a retry) gets a new pair instead of revoking the session
@@ -190,6 +192,10 @@ telemetry:
 #   # worker_id: 5            # static override; omit for Redis auto-allocation
 #   redis:
 #     addr: "127.0.0.1:6379"
+#     username: ""
+#     password: ""
+#     db: 0
+#     tls: false
 #   ttl: 30s
 #   renew_interval: 10s
 #   safety_margin: 5s

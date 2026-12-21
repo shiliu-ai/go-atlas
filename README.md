@@ -616,7 +616,7 @@ resp, err := hc.Delete(ctx, url)
 
 ### ID Generation
 
-Four strategies for different needs (standalone utilities, no Pillar needed):
+Multiple strategies for different needs (standalone utilities, no Pillar needed):
 
 ```go
 id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000" (UUIDv4)

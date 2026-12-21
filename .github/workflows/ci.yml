@@ -44,7 +44,7 @@ jobs:
         run: |
           versions=$(
             for mod in pillar/storage pillar/sms pillar/email; do
-              awk '/^\tgithub\.com\/shiliu-ai\/go-atlas / { print $2 }' "$mod/go.mod"
+              awk '/^\tgithub\.com\/shiliu-ai\/go-atlas v/ { print $2 }' "$mod/go.mod"
             done | sort -u
           )
           count=$(echo "$versions" | grep -c .)

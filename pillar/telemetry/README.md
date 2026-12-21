@@ -171,9 +171,10 @@ concurrently; errors are joined via `errors.Join`.
 
 The Pillar's primary job for downstream services is to give you a reliable
 `Meter` for **custom business alerts** — order counts, payment failures,
-tenant quota hits, etc. The framework deliberately does **not** ship
-typed-label facades or auto-instrument your DB/cache — you keep full control
-over your domain signals.
+tenant quota hits, etc. Infrastructure signals (HTTP RED, outbound HTTP,
+GORM SQL + pool stats, Redis commands + pool stats, scheduler jobs) are
+instrumented automatically by their Pillars, while the framework deliberately
+avoids typed-label facades so you keep full control over your domain metrics.
 
 ### Template
 

@@ -591,7 +591,7 @@ resp, err := hc.Delete(ctx, url)
 
 ### ID 生成
 
-四种策略，适配不同场景（独立工具，无需 Pillar）：
+多种策略，适配不同场景（独立工具，无需 Pillar）：
 
 ```go
 id.UUID()                       // "550e8400-e29b-41d4-a716-446655440000" (UUIDv4)
