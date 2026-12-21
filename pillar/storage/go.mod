@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.32.11
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.11
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.96.3
-	github.com/shiliu-ai/go-atlas v0.10.0
+	github.com/shiliu-ai/go-atlas v0.10.1
 	github.com/tencentyun/cos-go-sdk-v5 v0.7.72
 	github.com/volcengine/ve-tos-golang-sdk/v2 v2.9.1
 	go.opentelemetry.io/otel v1.43.0
