@@ -2,6 +2,8 @@ package httpclient
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
 )
@@ -32,8 +34,11 @@ func (c *Client) Name() string { return "httpclient" }
 
 func (c *Client) Init(core *atlas.Core) error {
 	var cfg Config
-	// httpclient config is optional — use defaults if missing.
-	_ = core.Unmarshal("httpclient", &cfg)
+	// httpclient config is optional — use defaults if missing, but fail fast on
+	// malformed or (in strict mode) unknown keys.
+	if err := core.Unmarshal("httpclient", &cfg); err != nil && !errors.Is(err, atlas.ErrConfigNotFound) {
+		return fmt.Errorf("httpclient: %w", err)
+	}
 
 	logger := core.Logger("httpclient")
 	initialized := NewClient(cfg, logger)

@@ -113,3 +113,55 @@ func TestRateLimitMiddleware_TimesOutFailsOpen(t *testing.T) {
 		t.Fatalf("blocked limiter should time out and fail open (200), got %d", rec.Code)
 	}
 }
+
+func TestRateLimitMiddleware_DetailedHeadersAndRetryAfter(t *testing.T) {
+	s := &memStore{
+		buckets: make(map[string]*rlBucket),
+		rate:    2,
+		window:  30 * time.Second,
+		done:    make(chan struct{}),
+	}
+
+	r := gin.New()
+	r.Use(rateLimitMiddleware(s, log.NewDefault(log.LevelError)))
+	r.GET("/", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	// 1st request: allowed, remaining = 1, no Retry-After
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("1st status = %d, want 200", rec1.Code)
+	}
+	if got := rec1.Header().Get("X-RateLimit-Limit"); got != "2" {
+		t.Fatalf("X-RateLimit-Limit = %q, want 2", got)
+	}
+	if got := rec1.Header().Get("X-RateLimit-Remaining"); got != "1" {
+		t.Fatalf("X-RateLimit-Remaining = %q, want 1", got)
+	}
+	if got := rec1.Header().Get("X-RateLimit-Reset"); got == "" {
+		t.Fatal("expected non-empty X-RateLimit-Reset")
+	}
+	if got := rec1.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("unexpected Retry-After on 200: %q", got)
+	}
+
+	// 2nd request: allowed, remaining = 0
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("2nd status=%d remaining=%q", rec2.Code, rec2.Header().Get("X-RateLimit-Remaining"))
+	}
+
+	// 3rd request: denied 429 with RFC 9110 Retry-After
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd status = %d, want 429", rec3.Code)
+	}
+	if got := rec3.Header().Get("Retry-After"); got == "" || got == "0" {
+		t.Fatalf("expected positive Retry-After on 429, got %q", got)
+	}
+	if got := rec3.Header().Get("X-RateLimit-Remaining"); got != "0" {
+		t.Fatalf("X-RateLimit-Remaining on 429 = %q, want 0", got)
+	}
+}

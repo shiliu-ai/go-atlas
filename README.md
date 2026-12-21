@@ -269,6 +269,8 @@ Environment variables are supported in two ways:
 - Direct overrides with the `APP_` prefix (configurable via `WithEnvPrefix`), even when a config file or section is absent: `APP_SERVER_PORT=9090`, `APP_REDIS_ADDR=127.0.0.1:6379`.
 - Braced interpolation inside YAML files: `${VAR}`, `${VAR:-default}`, and `${VAR-default}` (use `$${VAR}` for a literal `${VAR}`; bare `$VAR` tokens are left untouched so passwords and hashes are never corrupted).
 
+Unrecognized keys inside decoded config sections emit a structured `WARN` log by default (or fail fast with `atlas.ErrUnusedConfigKey` when `atlas.WithStrictConfig()` is passed).
+
 ## Features
 
 ### Authentication
@@ -768,7 +770,7 @@ Atlas registers these middleware by default:
 | **I18n** | Detects locale from `Accept-Language` header |
 | **Logging** | Structured request logs with latency, status, path |
 | **CORS** | Configurable cross-origin resource sharing |
-| **Rate Limit** | Sliding window rate limiter (local or distributed via `ratelimit.Pillar()`) |
+| **Rate Limit** | Fixed-window rate limiter with `X-RateLimit-*` & RFC 9110 `Retry-After` headers (local or distributed via `ratelimit.Pillar()`, plus per-route `rl.Middleware(...)`) |
 | **Max Body Bytes** | Optional request body size cap via `server.max_body_bytes` or route-level `atlas.MaxBodyBytes(limit)` |
 
 Pillars that implement `PreMiddlewareProvider` (e.g. telemetry) wrap the core request pipeline right after Recovery so access logs carry `trace_id`/`span_id` and rejected requests are recorded in HTTP metrics. Pillars that implement `MiddlewareProvider` (e.g. serviceclient) inject their middleware between core defaults and user middleware.
@@ -815,7 +817,7 @@ telemetry:
     exemplars: true               # metric → trace correlation
 ```
 
-HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. End-to-end spans and metrics also cover outbound HTTP (`httpclient` / `serviceclient`), GORM SQL queries + DB connection pools (`database`), Redis commands/pipelines + pool stats (`cache`), and scheduled cron jobs (`scheduler`); every API response includes `trace_id` for end-to-end debugging.
+HTTP RED metrics follow OTel semconv (`http.server.request.duration`, `http.server.active_requests`) with `http.route` set from gin's matched template so labels stay bounded. End-to-end spans and metrics also cover outbound HTTP (`httpclient` / `serviceclient`), GORM SQL queries + DB connection pools (`database`), Redis commands/pipelines + pool stats (`cache`), object storage / SMS / email / OAuth2 exchanges (`storage`, `sms`, `email`, `oauth`), and scheduled cron jobs (`scheduler` runs & duration); every API response includes `trace_id` for end-to-end debugging.
 
 For extension points (custom Views, extra Resource attributes, shared Prometheus registry, opt-out of OTel globals) see [`pillar/telemetry/README.md`](pillar/telemetry/README.md).
 

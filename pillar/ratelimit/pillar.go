@@ -127,6 +127,7 @@ func (l *RedisLimiter) Init(core *atlas.Core) error {
 	l.window = initialized.window
 	l.windowMS = initialized.windowMS
 	l.keyPrefix = initialized.keyPrefix
+	l.logger = core.Logger("ratelimit")
 	return nil
 }
 

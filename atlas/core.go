@@ -11,22 +11,24 @@ import (
 // It provides access to configuration, logging, and previously-initialized
 // Pillars without exposing the full Atlas instance.
 type Core struct {
-	serviceName string
-	config      *viper.Viper
-	envPrefix   string
-	logger      log.Logger
-	registry    *pillarRegistry
+	serviceName  string
+	config       *viper.Viper
+	envPrefix    string
+	strictConfig bool
+	logger       log.Logger
+	registry     *pillarRegistry
 }
 
 // newCore creates a Core from a viper config, env prefix, logger, and registry.
 // This is intended for internal use by Atlas.
-func newCore(serviceName string, config *viper.Viper, envPrefix string, logger log.Logger, registry *pillarRegistry) *Core {
+func newCore(serviceName string, config *viper.Viper, envPrefix string, strictConfig bool, logger log.Logger, registry *pillarRegistry) *Core {
 	return &Core{
-		serviceName: serviceName,
-		config:      config,
-		envPrefix:   envPrefix,
-		logger:      logger,
-		registry:    registry,
+		serviceName:  serviceName,
+		config:       config,
+		envPrefix:    envPrefix,
+		strictConfig: strictConfig,
+		logger:       logger,
+		registry:     registry,
 	}
 }
 
@@ -37,7 +39,7 @@ func (c *Core) ServiceName() string { return c.serviceName }
 
 // Unmarshal deserializes the config section at key into target.
 func (c *Core) Unmarshal(key string, target any) error {
-	return unmarshalSection(c.config, c.envPrefix, key, target)
+	return unmarshalSection(c.config, c.envPrefix, key, target, c.logger, c.strictConfig)
 }
 
 // Logger returns a sub-logger with the given name prefix.

@@ -18,10 +18,11 @@ import (
 // Atlas is the central framework instance that manages configuration,
 // HTTP server, Pillars, middleware, and lifecycle.
 type Atlas struct {
-	name        string
-	configName  string
-	configPaths []string
-	envPrefix   string
+	name         string
+	configName   string
+	configPaths  []string
+	envPrefix    string
+	strictConfig bool
 
 	config  *viper.Viper
 	coreCfg coreConfig
@@ -87,7 +88,7 @@ func NewE(name string, opts ...Option) (*Atlas, error) {
 	}
 
 	// 2. Load config.
-	v, cfg, err := loadConfig(a.configName, a.configPaths, a.envPrefix)
+	v, cfg, unusedCoreKeys, err := loadConfig(a.configName, a.configPaths, a.envPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("atlas: %w", err)
 	}
@@ -104,6 +105,12 @@ func NewE(name string, opts ...Option) (*Atlas, error) {
 	}
 	log.SetGlobal(a.logger)
 
+	// Report any unrecognized keys inside the core config sections now that
+	// the logger is ready (or fail fast when WithStrictConfig is enabled).
+	if err := reportUnusedKeys("", unusedCoreKeys, a.logger, a.strictConfig); err != nil {
+		return nil, err
+	}
+
 	// Init i18n bundle.
 	a.initI18n()
 
@@ -117,7 +124,7 @@ func NewE(name string, opts ...Option) (*Atlas, error) {
 	// 4. Init Pillars (in registration order). If a Pillar fails to initialize,
 	// unwind already-initialized Pillars in reverse order before returning so
 	// connections and background resources do not leak.
-	core := newCore(a.name, a.config, a.envPrefix, a.logger, a.registry)
+	core := newCore(a.name, a.config, a.envPrefix, a.strictConfig, a.logger, a.registry)
 	pillars := a.registry.Pillars()
 	unwind := func(upto int) {
 		unwindCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -201,7 +208,7 @@ func (a *Atlas) Engine() *gin.Engine {
 // Unmarshal deserializes the config section at key into target.
 // Supports mapstructure squash and pure environment-variable overrides.
 func (a *Atlas) Unmarshal(key string, target any) error {
-	return unmarshalSection(a.config, a.envPrefix, key, target)
+	return unmarshalSection(a.config, a.envPrefix, key, target, a.logger, a.strictConfig)
 }
 
 // Logger returns the initialized logger.

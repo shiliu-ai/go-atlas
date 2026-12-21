@@ -1,16 +1,20 @@
 package atlas
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
+
+	"github.com/shiliu-ai/go-atlas/aether/log"
 )
 
 // ErrConfigNotFound is returned (wrapped) by Atlas.Unmarshal and Core.Unmarshal
@@ -19,6 +23,11 @@ import (
 // errors.Is(err, atlas.ErrConfigNotFound) so genuine decode/type errors still
 // fail fast at startup.
 var ErrConfigNotFound = stderrors.New("config section not found")
+
+// ErrUnusedConfigKey is returned (wrapped) when WithStrictConfig is enabled and
+// a decoded config section contains keys that do not match any field on the
+// target struct.
+var ErrUnusedConfigKey = stderrors.New("unused config keys")
 
 // coreConfig holds only what Atlas Core needs (server, log, i18n, middleware).
 type coreConfig struct {
@@ -241,10 +250,84 @@ func collectStructKeysVisited(t reflect.Type, prefix string, visiting map[reflec
 	return keys
 }
 
+// decoderWithMetadata returns a Viper DecoderConfigOption that enables
+// mapstructure squash and captures decode metadata (including unused keys).
+func decoderWithMetadata(md *mapstructure.Metadata) viper.DecoderConfigOption {
+	return func(dc *mapstructure.DecoderConfig) {
+		dc.Squash = true
+		dc.Metadata = md
+	}
+}
+
+func reportUnusedKeys(section string, unused []string, logger log.Logger, strict bool) error {
+	if len(unused) == 0 {
+		return nil
+	}
+	keys := make([]string, len(unused))
+	for i, k := range unused {
+		switch {
+		case section == "":
+			keys[i] = k
+		case strings.HasPrefix(k, "["):
+			keys[i] = section + k
+		default:
+			keys[i] = section + "." + k
+		}
+	}
+	sort.Strings(keys)
+	if strict {
+		if section != "" {
+			return fmt.Errorf("atlas: %w in %q: %s", ErrUnusedConfigKey, section, strings.Join(keys, ", "))
+		}
+		return fmt.Errorf("atlas: %w: %s", ErrUnusedConfigKey, strings.Join(keys, ", "))
+	}
+	if logger != nil {
+		logger.Warn(context.Background(), "atlas: unknown config keys ignored",
+			log.F("section", section),
+			log.F("keys", keys),
+		)
+	}
+	return nil
+}
+
+// collectUnusedCoreKeys inspects each of Atlas's five core config sections
+// (server, log, i18n, middleware, health) individually so unknown keys inside
+// those sections are caught without flagging Pillar or user-defined top-level
+// sections.
+func collectUnusedCoreKeys(v *viper.Viper) []string {
+	sections := []struct {
+		name   string
+		target func() any
+	}{
+		{"server", func() any { return &serverConfig{} }},
+		{"log", func() any { return &logConfig{} }},
+		{"i18n", func() any { return &i18nConfig{} }},
+		{"middleware", func() any { return &middlewareConfig{} }},
+		{"health", func() any { return &healthConfig{} }},
+	}
+	var unused []string
+	for _, sec := range sections {
+		sub := v.Sub(sec.name)
+		if sub == nil {
+			continue
+		}
+		var md mapstructure.Metadata
+		if err := sub.Unmarshal(sec.target(), decoderWithMetadata(&md)); err == nil {
+			for _, k := range md.Unused {
+				unused = append(unused, sec.name+"."+k)
+			}
+		}
+	}
+	sort.Strings(unused)
+	return unused
+}
+
 // unmarshalSection decodes the config section at key into target, applying
 // mapstructure squash and supporting environment variable overrides even when
 // the section or individual fields are absent from the YAML file.
-func unmarshalSection(v *viper.Viper, envPrefix, key string, target any) error {
+// Any keys present in the decoded section that do not match target fields are
+// logged at WARN (or returned as ErrUnusedConfigKey when strict is true).
+func unmarshalSection(v *viper.Viper, envPrefix, key string, target any, logger log.Logger, strict bool) error {
 	if v == nil {
 		return fmt.Errorf("atlas: %w: %q", ErrConfigNotFound, key)
 	}
@@ -258,7 +341,11 @@ func unmarshalSection(v *viper.Viper, envPrefix, key string, target any) error {
 		for _, fk := range fieldKeys {
 			_ = sub.BindEnv(fk, envKeyName(envPrefix, key+"."+fk))
 		}
-		return sub.Unmarshal(target, decoderWithSquash)
+		var md mapstructure.Metadata
+		if err := sub.Unmarshal(target, decoderWithMetadata(&md)); err != nil {
+			return err
+		}
+		return reportUnusedKeys(key, md.Unused, logger, strict)
 	}
 
 	// YAML section is absent. For struct targets, check whether any field is
@@ -284,8 +371,9 @@ func unmarshalSection(v *viper.Viper, envPrefix, key string, target any) error {
 
 // loadConfig reads configuration from file (with ${VAR} interpolation) and
 // environment variables using Viper. It returns the raw viper instance for
-// Pillar config access plus the decoded coreConfig.
-func loadConfig(configName string, paths []string, envPrefix string) (*viper.Viper, coreConfig, error) {
+// Pillar config access, the decoded coreConfig, and any unused keys discovered
+// inside the core config sections.
+func loadConfig(configName string, paths []string, envPrefix string) (*viper.Viper, coreConfig, []string, error) {
 	v := viper.New()
 	v.SetConfigName(configName)
 
@@ -300,17 +388,17 @@ func loadConfig(configName string, paths []string, envPrefix string) (*viper.Vip
 	if cfgFile, ext := findConfigFile(configName, paths); cfgFile != "" {
 		raw, err := os.ReadFile(cfgFile)
 		if err != nil {
-			return nil, coreConfig{}, fmt.Errorf("atlas: read config %q: %w", cfgFile, err)
+			return nil, coreConfig{}, nil, fmt.Errorf("atlas: read config %q: %w", cfgFile, err)
 		}
 		v.SetConfigFile(cfgFile)
 		v.SetConfigType(ext)
 		expanded := expandEnvBraced(string(raw))
 		if err := v.ReadConfig(strings.NewReader(expanded)); err != nil {
-			return nil, coreConfig{}, fmt.Errorf("atlas: read config: %w", err)
+			return nil, coreConfig{}, nil, fmt.Errorf("atlas: read config: %w", err)
 		}
 	} else if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, coreConfig{}, fmt.Errorf("atlas: read config: %w", err)
+			return nil, coreConfig{}, nil, fmt.Errorf("atlas: read config: %w", err)
 		}
 	}
 
@@ -322,8 +410,8 @@ func loadConfig(configName string, paths []string, envPrefix string) (*viper.Vip
 	}
 
 	if err := v.Unmarshal(&cfg, decoderWithSquash); err != nil {
-		return nil, coreConfig{}, fmt.Errorf("atlas: unmarshal core config: %w", err)
+		return nil, coreConfig{}, nil, fmt.Errorf("atlas: unmarshal core config: %w", err)
 	}
 
-	return v, cfg, nil
+	return v, cfg, collectUnusedCoreKeys(v), nil
 }

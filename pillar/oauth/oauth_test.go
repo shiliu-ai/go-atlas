@@ -12,6 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 
 	"github.com/shiliu-ai/go-atlas/atlas"
@@ -189,5 +194,71 @@ oauth:
 
 	if err := mgr.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestProvider_Exchange_EmitsClientSpanWithoutSecrets(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	}()
+
+	p := NewProvider("github", ProviderConfig{
+		ClientID:     "cid",
+		ClientSecret: "super-secret-oauth",
+		TokenURL:     "https://idp.example.com/oauth/token",
+	})
+
+	// 1) Successful exchange
+	okClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"tok_secret_123","token_type":"Bearer"}`)),
+			}, nil
+		}),
+	}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, okClient)
+	if _, err := p.Exchange(ctx, "auth-code-xyz"); err != nil {
+		t.Fatalf("Exchange success: %v", err)
+	}
+
+	// 2) Failed exchange
+	errClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+			}, nil
+		}),
+	}
+	ctxErr := context.WithValue(context.Background(), oauth2.HTTPClient, errClient)
+	if _, err := p.Exchange(ctxErr, "bad-code-xyz"); err == nil {
+		t.Fatal("expected Exchange error")
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %d, want 2", len(spans))
+	}
+	if spans[0].Name != "oauth.Exchange" || spans[0].SpanKind != trace.SpanKindClient {
+		t.Fatalf("span[0] = name:%q kind:%v", spans[0].Name, spans[0].SpanKind)
+	}
+	if spans[1].Status.Code != codes.Error {
+		t.Fatalf("span[1] status = %v, want Error", spans[1].Status)
+	}
+	for _, sp := range spans {
+		for _, attr := range sp.Attributes {
+			val := attr.Value.Emit()
+			if strings.Contains(val, "super-secret-oauth") || strings.Contains(val, "tok_secret_123") || strings.Contains(val, "auth-code-xyz") {
+				t.Fatalf("span %q leaked secret in attribute %s=%q", sp.Name, attr.Key, val)
+			}
+		}
 	}
 }

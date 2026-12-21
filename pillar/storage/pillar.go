@@ -36,8 +36,12 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("storages", &cfg); err != nil {
 		return fmt.Errorf("storages: %w", err)
 	}
-	m.reg = atlas.NewLazyRegistry("storage", cfg, func(_ string, c Config) (Storage, error) {
-		return newStorage(context.Background(), c)
+	m.reg = atlas.NewLazyRegistry("storage", cfg, func(name string, c Config) (Storage, error) {
+		s, err := newStorage(context.Background(), c)
+		if err != nil {
+			return nil, err
+		}
+		return wrapTracing(name, c.Driver, s), nil
 	})
 	return nil
 }

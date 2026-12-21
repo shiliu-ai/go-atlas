@@ -16,27 +16,33 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/shiliu-ai/go-atlas/aether/log"
 	"github.com/shiliu-ai/go-atlas/atlas"
 )
 
-// fixedWindow atomically increments a per-key counter and sets its expiry on
-// first use, allowing up to `limit` requests per window. Returns 1 to allow,
-// 0 to deny.
+// fixedWindow atomically increments a per-key counter, ensures a TTL is set
+// (healing any key missing an expiry), and returns {allowed, remaining, pttl_ms}.
 //
 // This is a fixed-window counter: a client can send up to `limit` requests at
 // the very end of one window and `limit` more at the start of the next, i.e. up
 // to 2*limit across a window boundary. That is the standard fixed-window
-// trade-off; use a smaller window (or a sliding-window algorithm) if strict
-// smoothing is required.
+// trade-off; use a smaller window if tighter smoothing is required.
 var fixedWindow = redis.NewScript(`
 local c = redis.call("INCR", KEYS[1])
-if c == 1 then
+local ttl = redis.call("PTTL", KEYS[1])
+if c == 1 or ttl < 0 then
     redis.call("PEXPIRE", KEYS[1], ARGV[1])
+    ttl = tonumber(ARGV[1])
 end
-if c > tonumber(ARGV[2]) then
-    return 0
+local limit = tonumber(ARGV[2])
+local remaining = limit - c
+if remaining < 0 then
+    remaining = 0
 end
-return 1
+if c > limit then
+    return {0, 0, ttl}
+end
+return {1, remaining, ttl}
 `)
 
 // Config configures the Redis limiter.
@@ -95,12 +101,13 @@ type RedisLimiter struct {
 	// Pillar option fields (applied during Init).
 	injectedClient *redis.Client
 	sharedRedis    bool
+	logger         log.Logger
 
 	metrics limiterMetrics
 }
 
 // Ensure interface compliance.
-var _ atlas.RateLimiter = (*RedisLimiter)(nil)
+var _ atlas.DetailedRateLimiter = (*RedisLimiter)(nil)
 
 // Redis constructs a RedisLimiter, dialing its own client from cfg.
 func Redis(cfg Config) (*RedisLimiter, error) {
@@ -149,18 +156,60 @@ func NewWithClient(client *redis.Client, rate int, window time.Duration, keyPref
 // Allow reports whether the request for key may proceed under the fixed-window
 // limit. A Redis error is returned to the caller (the middleware fails open).
 func (l *RedisLimiter) Allow(ctx context.Context, key string) (bool, error) {
-	res, err := fixedWindow.Run(ctx, l.client,
-		[]string{l.keyPrefix + key}, l.windowMS, l.rate).Int64()
+	d, err := l.AllowDecision(ctx, key)
+	return d.Allowed, err
+}
+
+// AllowDecision implements atlas.DetailedRateLimiter using the limiter's
+// configured default rate and window.
+func (l *RedisLimiter) AllowDecision(ctx context.Context, key string) (atlas.RateLimitDecision, error) {
+	return l.allowWith(ctx, key, l.rate, l.window, l.windowMS)
+}
+
+// AllowLimit evaluates an independent (rate, window) quota against key while
+// reusing this limiter's Redis connection pool and key prefix. Use this for
+// per-route or per-action limits (e.g. login, SMS OTP, exports).
+func (l *RedisLimiter) AllowLimit(ctx context.Context, key string, rate int, window time.Duration) (atlas.RateLimitDecision, error) {
+	if rate <= 0 {
+		return atlas.RateLimitDecision{}, fmt.Errorf("ratelimit: rate must be > 0")
+	}
+	if window < time.Millisecond {
+		return atlas.RateLimitDecision{}, fmt.Errorf("ratelimit: window must be >= 1ms")
+	}
+	return l.allowWith(ctx, key, rate, window, strconv.FormatInt(window.Milliseconds(), 10))
+}
+
+func (l *RedisLimiter) allowWith(ctx context.Context, key string, rate int, window time.Duration, windowMS string) (atlas.RateLimitDecision, error) {
+	if l == nil || l.client == nil {
+		return atlas.RateLimitDecision{}, fmt.Errorf("ratelimit: limiter not initialized")
+	}
+	vals, err := fixedWindow.Run(ctx, l.client,
+		[]string{l.keyPrefix + key}, windowMS, rate).Int64Slice()
 	if err != nil {
 		l.record("error")
-		return false, fmt.Errorf("ratelimit: %w", err)
+		return atlas.RateLimitDecision{}, fmt.Errorf("ratelimit: %w", err)
 	}
-	if res == 1 {
+	if len(vals) < 3 {
+		l.record("error")
+		return atlas.RateLimitDecision{}, fmt.Errorf("ratelimit: unexpected script reply length %d", len(vals))
+	}
+
+	resetAfter := time.Duration(vals[2]) * time.Millisecond
+	if resetAfter <= 0 {
+		resetAfter = window
+	}
+	decision := atlas.RateLimitDecision{
+		Allowed:    vals[0] == 1,
+		Limit:      rate,
+		Remaining:  int(vals[1]),
+		ResetAfter: resetAfter,
+	}
+	if decision.Allowed {
 		l.record("allowed")
-		return true, nil
+	} else {
+		l.record("denied")
 	}
-	l.record("denied")
-	return false, nil
+	return decision, nil
 }
 
 // Close closes the underlying Redis client only if this limiter dialed it

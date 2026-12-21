@@ -6,10 +6,17 @@ import (
 	"net/http"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
 )
 
-const defaultTimeout = 10 * time.Second
+const (
+	defaultTimeout = 10 * time.Second
+	tracerName     = "github.com/shiliu-ai/go-atlas/pillar/oauth"
+)
 
 // ProviderConfig holds OAuth2 provider configuration.
 type ProviderConfig struct {
@@ -74,12 +81,21 @@ func (p *Provider) Exchange(ctx context.Context, code string, opts ...oauth2.Aut
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "oauth.Exchange",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("oauth.provider", p.name)),
+	)
+	defer span.End()
+
 	if ctx.Value(oauth2.HTTPClient) == nil && p.httpClient != nil {
 		ctx = context.WithValue(ctx, oauth2.HTTPClient, p.httpClient)
 	}
 	token, err := p.config.Exchange(ctx, code, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("oauth: %s exchange: %w", p.name, err)
+		wrapped := fmt.Errorf("oauth: %s exchange: %w", p.name, err)
+		span.RecordError(wrapped)
+		span.SetStatus(codes.Error, wrapped.Error())
+		return nil, wrapped
 	}
 	return token, nil
 }

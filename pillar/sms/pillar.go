@@ -62,8 +62,12 @@ func (m *Manager) Init(core *atlas.Core) error {
 	if err := core.Unmarshal("sms", &cfg); err != nil {
 		return fmt.Errorf("sms: %w", err)
 	}
-	m.reg = atlas.NewLazyRegistry("sms", cfg, func(_ string, c Config) (SMS, error) {
-		return newSMS(c)
+	m.reg = atlas.NewLazyRegistry("sms", cfg, func(name string, c Config) (SMS, error) {
+		svc, err := newSMS(c)
+		if err != nil {
+			return nil, err
+		}
+		return wrapTracing(name, c.Driver, svc), nil
 	})
 	return nil
 }

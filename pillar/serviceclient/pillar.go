@@ -2,6 +2,7 @@ package serviceclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -52,9 +53,11 @@ func (m *Manager) Init(core *atlas.Core) error {
 		return fmt.Errorf("services: %w", err)
 	}
 
-	// Read httpclient defaults for fallback.
+	// Read httpclient defaults for fallback (optional section).
 	var defaults httpclient.Config
-	_ = core.Unmarshal("httpclient", &defaults)
+	if err := core.Unmarshal("httpclient", &defaults); err != nil && !errors.Is(err, atlas.ErrConfigNotFound) {
+		return fmt.Errorf("services: httpclient defaults: %w", err)
+	}
 
 	logger := core.Logger("serviceclient")
 	if logger == nil {

@@ -296,3 +296,122 @@ func TestScheduler_RootSpanAndPanicTrace(t *testing.T) {
 		t.Fatalf("expected panicked job span to have Error status, got name=%q status=%v", spans[1].Name, spans[1].Status)
 	}
 }
+
+type contextCheckLock struct {
+	acquire        bool
+	released       int
+	releaseCtxErr  error
+	releaseTraceID bool
+}
+
+func (l *contextCheckLock) Acquire(context.Context) (bool, error) {
+	return l.acquire, nil
+}
+
+func (l *contextCheckLock) Release(ctx context.Context) error {
+	l.released++
+	l.releaseCtxErr = ctx.Err()
+	l.releaseTraceID = trace.SpanFromContext(ctx).SpanContext().HasTraceID()
+	return nil
+}
+
+func TestManager_Register_RejectsNegativeTimeout(t *testing.T) {
+	m := testManager()
+	err := m.Register(Job{
+		Name:    "bad-timeout",
+		Spec:    "@every 1m",
+		Timeout: -time.Second,
+		Run:     func(context.Context) error { return nil },
+	})
+	if err == nil {
+		t.Fatal("expected error for negative Timeout")
+	}
+}
+
+func TestManager_RunJob_TimeoutCancelsJobButStillReleasesLock(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	}()
+
+	lock := &contextCheckLock{acquire: true}
+	var runErr error
+	m := testManager()
+	m.runJob(Job{
+		Name:    "slow-job",
+		Spec:    "@every 1h",
+		Timeout: 30 * time.Millisecond,
+		Lock:    lock,
+		Run: func(ctx context.Context) error {
+			<-ctx.Done()
+			runErr = ctx.Err()
+			return runErr
+		},
+	})
+
+	if !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", runErr)
+	}
+	if lock.released != 1 {
+		t.Fatalf("lock released = %d, want 1", lock.released)
+	}
+	if lock.releaseCtxErr != nil {
+		t.Fatalf("lock Release received cancelled ctx (%v); must use WithoutCancel", lock.releaseCtxErr)
+	}
+	if !lock.releaseTraceID {
+		t.Fatal("lock Release ctx should preserve trace ID for observability")
+	}
+}
+
+func TestScheduler_MetricsCarryJobNameAndDurationExcludesSkipped(t *testing.T) {
+	reader := newTestReader(t)
+	m := testManager()
+
+	m.runJob(Job{Name: "billing", Spec: "@every 1h", Run: func(context.Context) error { return nil }})
+	m.runJob(Job{Name: "skipped-job", Spec: "@every 1h", Lock: &fakeLock{acquire: false}, Run: func(context.Context) error { return nil }})
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+
+	var sawBillingRun, sawSkippedRun bool
+	var durationCount uint64
+	for _, sm := range rm.ScopeMetrics {
+		for _, met := range sm.Metrics {
+			switch met.Name {
+			case "scheduler.job.runs":
+				sum := met.Data.(metricdata.Sum[int64])
+				for _, dp := range sum.DataPoints {
+					jobAttr, _ := dp.Attributes.Value("scheduler.job.name")
+					resAttr, _ := dp.Attributes.Value("result")
+					if jobAttr.AsString() == "billing" && resAttr.AsString() == "success" && dp.Value == 1 {
+						sawBillingRun = true
+					}
+					if jobAttr.AsString() == "skipped-job" && resAttr.AsString() == "skipped" && dp.Value == 1 {
+						sawSkippedRun = true
+					}
+				}
+			case "scheduler.job.duration":
+				hist := met.Data.(metricdata.Histogram[float64])
+				for _, dp := range hist.DataPoints {
+					jobAttr, _ := dp.Attributes.Value("scheduler.job.name")
+					if jobAttr.AsString() == "skipped-job" {
+						t.Fatal("skipped job must not be recorded in scheduler.job.duration histogram")
+					}
+					durationCount += dp.Count
+				}
+			}
+		}
+	}
+	if !sawBillingRun || !sawSkippedRun {
+		t.Fatalf("missing expected job-labeled counter points: billing=%v skipped=%v", sawBillingRun, sawSkippedRun)
+	}
+	if durationCount != 1 {
+		t.Fatalf("scheduler.job.duration count = %d, want 1", durationCount)
+	}
+}

@@ -140,8 +140,11 @@ func (t *Telemetry) Init(core *atlas.Core) (err error) {
 
 	var cfg Config
 	// "section missing" is fine — a zero Config runs in NoOp mode, matching
-	// the pattern used by pillar/httpclient.
-	_ = core.Unmarshal("telemetry", &cfg)
+	// the pattern used by pillar/httpclient; malformed or strict-mode unknown
+	// keys fail fast.
+	if uerr := core.Unmarshal("telemetry", &cfg); uerr != nil && !errors.Is(uerr, atlas.ErrConfigNotFound) {
+		return fmt.Errorf("telemetry: %w", uerr)
+	}
 	cfg.applyDefaults()
 	if verr := cfg.Validate(); verr != nil {
 		return verr

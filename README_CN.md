@@ -269,6 +269,8 @@ middleware:
 - 直接覆盖：默认前缀为 `APP_`（可通过 `WithEnvPrefix` 自定义），嵌套键使用下划线分隔，即使没有配置文件或省略了对应配置段也能生效：`APP_SERVER_PORT=9090`、`APP_REDIS_ADDR=127.0.0.1:6379`。
 - YAML 文件插值：支持 `${VAR}`、`${VAR:-default}` 和 `${VAR-default}`（使用 `$${VAR}` 输出字面 `${VAR}`；不展开裸 `$VAR`，避免密码或哈希中的 `$` 被误伤）。
 
+已解码配置段内若出现未识别字段，默认输出结构化 `WARN` 日志提示（传入 `atlas.WithStrictConfig()` 可开启严格模式，返回 `atlas.ErrUnusedConfigKey` 快速失败）。
+
 ## 功能模块
 
 ### 认证
@@ -743,7 +745,7 @@ Atlas 默认注册以下中间件：
 | **I18n** | 从 `Accept-Language` 请求头检测语言环境 |
 | **Logging** | 结构化请求日志，包含耗时、状态码、路径 |
 | **CORS** | 可配置的跨域资源共享 |
-| **Rate Limit** | 滑动窗口限流器（本地内存或通过 `ratelimit.Pillar()` 接入 Redis 分布式限流） |
+| **Rate Limit** | 固定窗口限流器，自动输出 `X-RateLimit-*` 与 RFC 9110 `Retry-After` 头（本地内存或通过 `ratelimit.Pillar()` 接入 Redis 分布式限流，并支持路由级 `rl.Middleware(...)`） |
 | **Max Body Bytes** | 可选请求体大小上限（全局 `server.max_body_bytes` 或路由级 `atlas.MaxBodyBytes(limit)`） |
 
 实现 `PreMiddlewareProvider` 接口的 Pillar（如 telemetry）会挂载在 Recovery 之后、核心默认中间件之前，使访问日志自动携带 `trace_id`/`span_id`，且被限流/拒绝的请求也能纳入 HTTP 指标。实现 `MiddlewareProvider` 接口的 Pillar（如 serviceclient）会自动注入在核心默认中间件与用户自定义中间件之间。
@@ -790,7 +792,7 @@ telemetry:
     exemplars: true
 ```
 
-HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。全链路追踪与指标同时覆盖出站 HTTP（`httpclient` / `serviceclient`）、GORM SQL 查询与数据库连接池（`database`）、Redis 命令/Pipeline 与连接池状态（`cache`）以及定时任务根 Span（`scheduler`），每个 API 响应都携带 `trace_id` 用于端到端排查。
+HTTP RED 指标遵循 OTel semconv 命名（`http.server.request.duration`、`http.server.active_requests`），`http.route` 标签取自 gin 的模板路径，天然低基数。全链路追踪与指标同时覆盖出站 HTTP（`httpclient` / `serviceclient`）、GORM SQL 查询与数据库连接池（`database`）、Redis 命令/Pipeline 与连接池状态（`cache`）、对象存储 / 短信 / 邮件 / OAuth2 令牌交换（`storage` / `sms` / `email` / `oauth`）以及定时任务根 Span 与耗时指标（`scheduler`），每个 API 响应都携带 `trace_id` 用于端到端排查。
 
 扩展点（自定义 View、额外 Resource 属性、共享 Prometheus registry、可选关闭 OTel 全局注册）详见 [`pillar/telemetry/README.md`](pillar/telemetry/README.md)。
 

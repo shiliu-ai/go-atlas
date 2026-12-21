@@ -28,6 +28,13 @@ func WithEnvPrefix(prefix string) Option {
 	return func(a *Atlas) { a.envPrefix = prefix }
 }
 
+// WithStrictConfig makes unrecognized keys inside decoded configuration
+// sections (core sections, Pillar sections, and Atlas.Unmarshal targets) fail
+// fast with ErrUnusedConfigKey instead of logging a warning.
+func WithStrictConfig() Option {
+	return func(a *Atlas) { a.strictConfig = true }
+}
+
 // WithLogger overrides the auto-created logger.
 func WithLogger(l log.Logger) Option {
 	return func(a *Atlas) { a.logger = l }

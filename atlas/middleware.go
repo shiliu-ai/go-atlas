@@ -472,6 +472,58 @@ type RateLimiter interface {
 	Allow(ctx context.Context, key string) (bool, error)
 }
 
+// RateLimitDecision carries the full outcome of a rate-limit check so HTTP
+// middleware can emit RFC 9110 Retry-After and X-RateLimit-* response headers.
+type RateLimitDecision struct {
+	Allowed    bool
+	Limit      int
+	Remaining  int
+	ResetAfter time.Duration
+}
+
+// DetailedRateLimiter is an optional extension of RateLimiter that exposes
+// quota metadata (limit, remaining budget, and reset duration) for HTTP headers.
+type DetailedRateLimiter interface {
+	RateLimiter
+	AllowDecision(ctx context.Context, key string) (RateLimitDecision, error)
+}
+
+func ceilSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	secs := (d + time.Second - 1) / time.Second
+	if secs < 1 {
+		return 1
+	}
+	return int64(secs)
+}
+
+// WriteRateLimitHeaders writes standard X-RateLimit-* headers (when Limit > 0)
+// and RFC 9110 Retry-After (when the request is denied and ResetAfter > 0).
+func WriteRateLimitHeaders(w http.ResponseWriter, d RateLimitDecision) {
+	if w == nil {
+		return
+	}
+	h := w.Header()
+	if d.Limit > 0 {
+		h.Set("X-RateLimit-Limit", strconv.Itoa(d.Limit))
+		rem := d.Remaining
+		if rem < 0 {
+			rem = 0
+		}
+		h.Set("X-RateLimit-Remaining", strconv.Itoa(rem))
+		if resetSec := ceilSeconds(d.ResetAfter); resetSec > 0 {
+			h.Set("X-RateLimit-Reset", strconv.FormatInt(resetSec, 10))
+		}
+	}
+	if !d.Allowed {
+		if retrySec := ceilSeconds(d.ResetAfter); retrySec > 0 {
+			h.Set("Retry-After", strconv.FormatInt(retrySec, 10))
+		}
+	}
+}
+
 // rateLimitMiddleware limits requests using the given RateLimiter, keyed by
 // client IP. If the limiter backend errors it fails open (allows the request)
 // so an unavailable backend cannot take down the service.
@@ -479,7 +531,21 @@ func rateLimitMiddleware(limiter RateLimiter, logger log.Logger) gin.HandlerFunc
 	return func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), rateLimitTimeout)
 		defer cancel()
-		allowed, err := limiter.Allow(ctx, c.ClientIP())
+
+		var (
+			allowed bool
+			err     error
+		)
+		if dl, ok := limiter.(DetailedRateLimiter); ok {
+			var decision RateLimitDecision
+			decision, err = dl.AllowDecision(ctx, c.ClientIP())
+			if err == nil {
+				WriteRateLimitHeaders(c.Writer, decision)
+				allowed = decision.Allowed
+			}
+		} else {
+			allowed, err = limiter.Allow(ctx, c.ClientIP())
+		}
 		if err != nil {
 			logger.Warn(c.Request.Context(), "rate limiter backend error, failing open",
 				log.F("error", err))
@@ -509,30 +575,55 @@ type memStore struct {
 	stopOnce sync.Once
 }
 
-// Ensure memStore satisfies RateLimiter.
-var _ RateLimiter = (*memStore)(nil)
+// Ensure memStore satisfies DetailedRateLimiter.
+var _ DetailedRateLimiter = (*memStore)(nil)
 
 // Allow implements RateLimiter for the local in-memory store (never errors).
-func (s *memStore) Allow(_ context.Context, key string) (bool, error) {
-	return s.allow(key), nil
+func (s *memStore) Allow(ctx context.Context, key string) (bool, error) {
+	d, err := s.AllowDecision(ctx, key)
+	return d.Allowed, err
 }
 
-func (s *memStore) allow(key string) bool {
+// AllowDecision implements DetailedRateLimiter for the local in-memory store.
+func (s *memStore) AllowDecision(_ context.Context, key string) (RateLimitDecision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
 	b, ok := s.buckets[key]
 	if !ok || now.Sub(b.lastReset) >= s.window {
-		s.buckets[key] = &rlBucket{tokens: s.rate - 1, lastReset: now}
-		return true
+		rem := s.rate - 1
+		if rem < 0 {
+			rem = 0
+		}
+		s.buckets[key] = &rlBucket{tokens: rem, lastReset: now}
+		return RateLimitDecision{
+			Allowed:    true,
+			Limit:      s.rate,
+			Remaining:  rem,
+			ResetAfter: s.window,
+		}, nil
 	}
 
+	resetAfter := s.window - now.Sub(b.lastReset)
+	if resetAfter < 0 {
+		resetAfter = 0
+	}
 	if b.tokens > 0 {
 		b.tokens--
-		return true
+		return RateLimitDecision{
+			Allowed:    true,
+			Limit:      s.rate,
+			Remaining:  b.tokens,
+			ResetAfter: resetAfter,
+		}, nil
 	}
-	return false
+	return RateLimitDecision{
+		Allowed:    false,
+		Limit:      s.rate,
+		Remaining:  0,
+		ResetAfter: resetAfter,
+	}, nil
 }
 
 func (s *memStore) cleanup() {
