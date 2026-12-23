@@ -81,7 +81,7 @@ func (g *gormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 	// SQL interpolation on every fast successful query in production.
 	switch {
 	case err != nil && g.level >= logger.Error &&
-		!(g.ignoreRecordNotFoundError && errors.Is(err, logger.ErrRecordNotFound)):
+		(!g.ignoreRecordNotFoundError || !errors.Is(err, logger.ErrRecordNotFound)):
 		g.logger.Error(ctx, err.Error(), logFields()...)
 	case g.slowThreshold > 0 && elapsed > g.slowThreshold && g.level >= logger.Warn:
 		g.logger.Warn(ctx, "slow sql", logFields()...)

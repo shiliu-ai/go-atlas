@@ -62,7 +62,7 @@ func WithRateLimiter(rl RateLimiter) Option {
 		if rl == nil {
 			return
 		}
-		if v := reflect.ValueOf(rl); v.Kind() == reflect.Ptr && v.IsNil() {
+		if v := reflect.ValueOf(rl); v.Kind() == reflect.Pointer && v.IsNil() {
 			return
 		}
 		a.rateLimiter = rl

@@ -93,7 +93,7 @@ func TestWrapTOSError(t *testing.T) {
 
 			if tc.wantErr == nil {
 				// "unchanged" means the original error is returned as-is.
-				if got != tc.in {
+				if !errors.Is(got, tc.in) {
 					t.Fatalf("wrapTOSError(%v) = %v, want unchanged", tc.in, got)
 				}
 				return

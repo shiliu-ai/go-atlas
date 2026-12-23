@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,11 +46,14 @@ func newRedisLock(client *redis.Client, key string, ttl time.Duration) *RedisLoc
 }
 
 func (l *RedisLock) Acquire(ctx context.Context) (bool, error) {
-	ok, err := l.client.SetNX(ctx, l.key, l.value, l.ttl).Result()
+	err := l.client.SetArgs(ctx, l.key, l.value, redis.SetArgs{Mode: "NX", TTL: l.ttl}).Err()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("lock: acquire %s: %w", l.key, err)
 	}
-	return ok, nil
+	return true, nil
 }
 
 func (l *RedisLock) Release(ctx context.Context) error {

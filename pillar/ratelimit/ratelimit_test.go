@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func TestNewWithClient_CloseDoesNotCloseSharedClient(t *testing.T) {
 	}
 	// The shared client must still be usable (not closed): a command returns a
 	// connection error (no server) rather than redis.ErrClosed.
-	if err := client.Ping(context.Background()).Err(); err == redis.ErrClosed {
+	if err := client.Ping(context.Background()).Err(); errors.Is(err, redis.ErrClosed) {
 		t.Fatal("shared client was closed by limiter.Close()")
 	}
 	_ = client.Close()

@@ -41,7 +41,7 @@ func TestNewT(t *testing.T) {
 func TestWrap(t *testing.T) {
 	cause := fmt.Errorf("connection refused")
 	e := Wrap(CodeInternal, "db failed", cause)
-	if e.Unwrap() != cause {
+	if !Is(e.Unwrap(), cause) {
 		t.Error("Unwrap() should return the cause")
 	}
 	if e.Code() != CodeInternal {
@@ -71,7 +71,7 @@ func TestWithCause_PreservesReasonAndSentinelMatch(t *testing.T) {
 func TestWrapT(t *testing.T) {
 	cause := fmt.Errorf("timeout")
 	e := WrapT(CodeBadGateway, "error.upstream", cause, "svc-a")
-	if e.Unwrap() != cause {
+	if !Is(e.Unwrap(), cause) {
 		t.Error("Unwrap() should return the cause")
 	}
 	if e.MsgKey() != "error.upstream" {

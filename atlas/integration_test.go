@@ -156,7 +156,7 @@ func TestNewPanicsOnInitFailure(t *testing.T) {
 		if !ok {
 			t.Fatalf("panic value is not a string: %v", r)
 		}
-		if !(strings.Contains(msg, "broken") && strings.Contains(msg, "connection refused")) {
+		if !strings.Contains(msg, "broken") || !strings.Contains(msg, "connection refused") {
 			t.Fatalf("panic message should mention pillar name and error, got: %s", msg)
 		}
 	}()

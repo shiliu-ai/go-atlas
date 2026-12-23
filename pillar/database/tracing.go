@@ -151,7 +151,7 @@ func (p *otelPlugin) after(tx *gorm.DB) {
 	attrs = append(attrs, attribute.Int64("db.rows_affected", tx.RowsAffected))
 	span.SetAttributes(attrs...)
 
-	if tx.Error != nil && !(p.ignoreRecordNotFound && errors.Is(tx.Error, gorm.ErrRecordNotFound)) {
+	if tx.Error != nil && (!p.ignoreRecordNotFound || !errors.Is(tx.Error, gorm.ErrRecordNotFound)) {
 		span.RecordError(tx.Error)
 		span.SetStatus(codes.Error, tx.Error.Error())
 	}

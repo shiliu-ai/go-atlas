@@ -309,7 +309,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 		}
 
 		body, err := readBodyLimited(resp.Body, c.cfg.MaxResponseBodyBytes)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if attemptCancel != nil {
 			attemptCancel()
 		}

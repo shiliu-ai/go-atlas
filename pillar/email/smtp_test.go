@@ -2,6 +2,7 @@ package email
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,7 @@ func TestSMTP_SendNilRequestReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSMTP: %v", err)
 	}
-	if err := e.Send(context.Background(), nil); err != ErrInvalidRecipient {
+	if err := e.Send(context.Background(), nil); !errors.Is(err, ErrInvalidRecipient) {
 		t.Fatalf("Send(nil) = %v, want ErrInvalidRecipient", err)
 	}
 }

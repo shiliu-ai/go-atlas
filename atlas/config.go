@@ -189,7 +189,7 @@ func collectStructKeys(t reflect.Type, prefix string) []string {
 }
 
 func collectStructKeysVisited(t reflect.Type, prefix string, visiting map[reflect.Type]bool) []string {
-	for t != nil && t.Kind() == reflect.Ptr {
+	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t == nil || t.Kind() != reflect.Struct || visiting[t] {
@@ -202,12 +202,12 @@ func collectStructKeysVisited(t reflect.Type, prefix string, visiting map[reflec
 	for i := range t.NumField() {
 		f := t.Field(i)
 		ft := f.Type
-		for ft.Kind() == reflect.Ptr {
+		for ft.Kind() == reflect.Pointer {
 			ft = ft.Elem()
 		}
 		// Allow anonymous embedded structs even if the embedded type name is
 		// unexported, since mapstructure can still decode their exported fields.
-		if !f.IsExported() && !(f.Anonymous && ft.Kind() == reflect.Struct) {
+		if !f.IsExported() && (!f.Anonymous || ft.Kind() != reflect.Struct) {
 			continue
 		}
 
@@ -397,7 +397,8 @@ func loadConfig(configName string, paths []string, envPrefix string) (*viper.Vip
 			return nil, coreConfig{}, nil, fmt.Errorf("atlas: read config: %w", err)
 		}
 	} else if err := v.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+		var notFound viper.ConfigFileNotFoundError
+		if !stderrors.As(err, &notFound) {
 			return nil, coreConfig{}, nil, fmt.Errorf("atlas: read config: %w", err)
 		}
 	}

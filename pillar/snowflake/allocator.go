@@ -3,6 +3,7 @@ package snowflake
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -108,14 +109,15 @@ func (r *redisAllocator) Acquire(ctx context.Context) (int64, error) {
 	for n := int64(0); n <= maxWorkerID; n++ {
 		i := (start + n) % (maxWorkerID + 1)
 		key := fmt.Sprintf("%s%d", r.keyPrefix, i)
-		ok, err := r.client.SetNX(ctx, key, r.token, r.ttl).Result()
+		err := r.client.SetArgs(ctx, key, r.token, redis.SetArgs{Mode: "NX", TTL: r.ttl}).Err()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
 		if err != nil {
 			return 0, fmt.Errorf("snowflake: acquire worker id: %w", err)
 		}
-		if ok {
-			r.key = key
-			return i, nil
-		}
+		r.key = key
+		return i, nil
 	}
 	return 0, fmt.Errorf("snowflake: no free worker id (max %d instances)", maxWorkerID+1)
 }

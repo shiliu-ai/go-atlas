@@ -181,7 +181,7 @@ func (s *smtpClient) sendSMTP(ctx context.Context, addr string, auth smtp.Auth, 
 			return fmt.Errorf("email/smtp: dial: %w", err)
 		}
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -196,7 +196,7 @@ func (s *smtpClient) sendSMTP(ctx context.Context, addr string, auth smtp.Auth, 
 	if err != nil {
 		return fmt.Errorf("email/smtp: new client: %w", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if !s.cfg.TLS {
 		if ok, _ := client.Extension("STARTTLS"); ok {

@@ -2,6 +2,7 @@ package snowflake
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,7 +55,7 @@ func TestTryRenew_ConfirmedLeaseLossClosesGateImmediately(t *testing.T) {
 
 	m.tryRenew(context.Background())
 
-	if _, err := m.Generate(); err != ErrUnavailable {
+	if _, err := m.Generate(); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("expected gate closed (ErrUnavailable) after confirmed lease loss, got %v", err)
 	}
 }
