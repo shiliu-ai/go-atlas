@@ -686,6 +686,10 @@ response.Fail(c, errors.CodeNotFound, "user not found")
 
 response.Err(c, err)        // derive response from *errors.Error
 response.AbortErr(c, err)   // same as Err but aborts middleware chain
+
+// Server-Sent Events (auto-clears server.write_timeout & proxy buffering)
+sse, _ := response.NewSSE(c)
+_ = sse.Send("token", gin.H{"delta": "hello"})
 ```
 
 ### Pagination

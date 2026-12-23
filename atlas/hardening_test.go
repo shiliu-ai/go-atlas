@@ -2,9 +2,13 @@ package atlas
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestLazyRegistry_SlowKeyDoesNotBlockOtherKeysOrSnapshot(t *testing.T) {
@@ -87,5 +91,19 @@ func TestMemStore_BoundedBucketsPreventOOM(t *testing.T) {
 	}
 	if len(s.buckets) > 2 {
 		t.Fatalf("buckets grew beyond cap: %d", len(s.buckets))
+	}
+}
+
+func TestDisableWriteDeadline_MiddlewareRunsSafely(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/stream", DisableWriteDeadline(), func(c *gin.Context) {
+		c.String(http.StatusOK, "streamed")
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/stream", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "streamed" {
+		t.Fatalf("got status=%d body=%q", w.Code, w.Body.String())
 	}
 }

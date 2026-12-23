@@ -661,6 +661,10 @@ response.Fail(c, errors.CodeNotFound, "用户不存在")
 
 response.Err(c, err)        // 从 *errors.Error 推导响应
 response.AbortErr(c, err)   // 同 Err 但中止中间件链
+
+// Server-Sent Events 流式输出（自动解除 server.write_timeout 与反代缓冲）
+sse, _ := response.NewSSE(c)
+_ = sse.Send("token", gin.H{"delta": "hello"})
 ```
 
 ### 分页

@@ -155,6 +155,18 @@ func MaxBodyBytes(limit int64) gin.HandlerFunc {
 	}
 }
 
+// DisableWriteDeadline returns a Gin middleware that clears the HTTP server's
+// per-connection WriteTimeout for the current request via
+// http.ResponseController.SetWriteDeadline. Mount it on long-lived streaming
+// routes (SSE, AI token streaming, large file downloads) so the global
+// server.write_timeout does not terminate responses mid-stream.
+func DisableWriteDeadline() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+		c.Next()
+	}
+}
+
 // --- Recovery middleware ---
 
 // sensitiveHeaders are redacted from the request dump on panic so credentials

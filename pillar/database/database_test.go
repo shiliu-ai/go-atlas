@@ -4,15 +4,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"github.com/shiliu-ai/go-atlas/aether/log"
+	"github.com/shiliu-ai/go-atlas/atlas"
 )
 
 func TestResolveLogLevel_ShowSQLOverridesLowerLevels(t *testing.T) {
@@ -93,5 +100,77 @@ func TestNamedDB_RebindsTransactionContext(t *testing.T) {
 	got := DB(innerCtx, baseDB)
 	if got.Statement.Context.Value(innerKey) != "v2" {
 		t.Fatalf("DB() did not rebind active tx to inner context")
+	}
+}
+
+func TestManager_PillarLifecycleEagerInitAndMetrics(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `
+server:
+  mode: test
+databases:
+  default:
+    driver: unsupported
+  readonly:
+    driver: mysql
+    dsn: "invalid"
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := atlas.NewE("db-lazy", atlas.WithConfigPaths(dir), Pillar())
+	if err != nil {
+		t.Fatalf("NewE lazy db: %v", err)
+	}
+	mgr := Of(a)
+	if mgr.Name() != "databases" {
+		t.Fatalf("Name = %q, want databases", mgr.Name())
+	}
+	names := mgr.Names()
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"default", "readonly"}) {
+		t.Fatalf("Names = %v", names)
+	}
+	// Uninitialized lazy instances report healthy.
+	if err := mgr.Health(context.Background()); err != nil {
+		t.Fatalf("Health (lazy): %v", err)
+	}
+	// Unsupported driver fails on lazy Get.
+	if _, err := mgr.Default(); err == nil {
+		t.Fatal("expected error for unsupported driver")
+	}
+
+	// Register pool metrics with a manual reader and verify clean unregistration on Stop.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() { otel.SetMeterProvider(prev) })
+
+	mgr.ensurePoolMetrics()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect metrics: %v", err)
+	}
+	if err := mgr.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// EagerInit must fail fast during atlas.NewE.
+	eagerDir := t.TempDir()
+	eagerCfg := `
+server:
+  mode: test
+databases:
+  default:
+    driver: unsupported
+    eager_init: true
+`
+	if err := os.WriteFile(filepath.Join(eagerDir, "config.yaml"), []byte(eagerCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := atlas.NewE("db-eager", atlas.WithConfigPaths(eagerDir), Pillar()); err == nil {
+		t.Fatal("expected EagerInit to fail fast during atlas.NewE")
 	}
 }
