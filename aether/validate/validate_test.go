@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -162,5 +163,15 @@ func TestBindJSON_Returns413OnMaxBytesError(t *testing.T) {
 
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 (body: %s)", w.Code, w.Body.String())
+	}
+}
+
+func TestExtractTagName_JSONDashFallsThroughToURI(t *testing.T) {
+	type uriReq struct {
+		ID string `json:"-" uri:"user_id"`
+	}
+	fld, _ := reflect.TypeOf(uriReq{}).FieldByName("ID")
+	if got := extractTagName(fld); got != "user_id" {
+		t.Fatalf("extractTagName = %q, want user_id", got)
 	}
 }

@@ -1,11 +1,16 @@
 package pagination
 
-import "github.com/gin-gonic/gin"
+import (
+	"math"
+
+	"github.com/gin-gonic/gin"
+)
 
 const (
 	DefaultPage = 1
 	DefaultSize = 20
 	MaxSize     = 100
+	MaxPage     = 1_000_000
 )
 
 // Request represents pagination parameters from the client.
@@ -19,6 +24,9 @@ func (r *Request) Normalize() {
 	if r.Page < 1 {
 		r.Page = DefaultPage
 	}
+	if r.Page > MaxPage {
+		r.Page = MaxPage
+	}
 	if r.Size < 1 {
 		r.Size = DefaultSize
 	}
@@ -27,9 +35,17 @@ func (r *Request) Normalize() {
 	}
 }
 
-// Offset returns the SQL-style offset for the current page.
+// Offset returns the SQL-style offset for the current page, guarded against
+// negative values and integer overflow.
 func (r *Request) Offset() int {
-	return (r.Page - 1) * r.Size
+	if r.Page <= 1 || r.Size <= 0 {
+		return 0
+	}
+	p := r.Page - 1
+	if p > math.MaxInt/r.Size {
+		return math.MaxInt
+	}
+	return p * r.Size
 }
 
 // Response is a type-safe paginated result envelope.

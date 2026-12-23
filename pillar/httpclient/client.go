@@ -105,13 +105,13 @@ func NewClient(cfg Config, logger log.Logger) *Client {
 // while keeping independent timeouts and retry policies). If transport is nil,
 // a new tuned *http.Transport is created from cfg.
 func NewClientWithTransport(cfg Config, transport http.RoundTripper, logger log.Logger) *Client {
-	if cfg.Timeout == 0 {
+	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 	}
-	if cfg.RetryWait == 0 {
+	if cfg.RetryWait <= 0 {
 		cfg.RetryWait = 500 * time.Millisecond
 	}
 	if cfg.MaxResponseBodyBytes == 0 {
@@ -149,7 +149,10 @@ func NewClientWithTransport(cfg Config, transport http.RoundTripper, logger log.
 	}
 
 	return &Client{
-		http:   &http.Client{Timeout: cfg.Timeout, Transport: transport},
+		// Timeout is enforced per attempt in Do() when the caller's context
+		// has no deadline, so explicit caller deadlines (e.g.
+		// serviceclient.WithTimeout(30s)) can both tighten and extend timeouts.
+		http:   &http.Client{Transport: transport},
 		cfg:    cfg,
 		logger: logger,
 	}
@@ -233,40 +236,52 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	req = req.WithContext(ctx)
 
-	// Cache request body for retries.
+	canRetry := idempotentMethods[req.Method]
+	attempts := c.cfg.MaxRetries + 1
+
+	// Only buffer the request body in memory when retries can actually happen.
+	// Non-retryable requests (e.g. POST/PATCH or MaxRetries == 0) stream the
+	// body directly without loading large uploads into RAM.
 	var bodyBytes []byte
-	if req.Body != nil {
+	if req.Body != nil && canRetry && attempts > 1 {
 		var err error
 		bodyBytes, err = io.ReadAll(req.Body)
+		_ = req.Body.Close()
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, fmt.Errorf("httpclient: read request body: %w", err)
 		}
-		req.Body.Close()
-	}
-
-	canRetry := idempotentMethods[req.Method]
-	// Make the buffered body replayable: set ContentLength and GetBody so each
-	// attempt (and the transport itself) can rewind to a fresh reader.
-	if bodyBytes != nil {
+		// Make the buffered body replayable: set ContentLength and GetBody so
+		// each attempt (and the transport itself) can rewind to a fresh reader.
 		req.ContentLength = int64(len(bodyBytes))
 		req.GetBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 		}
 	}
 	var lastErr error
-	attempts := c.cfg.MaxRetries + 1
+	_, callerHasDeadline := ctx.Deadline()
 
 	for i := range attempts {
 		if bodyBytes != nil {
 			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
+		attemptReq := req
+		var attemptCancel context.CancelFunc
+		if !callerHasDeadline && c.cfg.Timeout > 0 {
+			attemptCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+			attemptCancel = cancel
+			attemptReq = req.WithContext(attemptCtx)
+		}
+
 		start := time.Now()
-		resp, err := c.http.Do(req)
+		resp, err := c.http.Do(attemptReq)
 
 		if err != nil {
+			if attemptCancel != nil {
+				attemptCancel()
+			}
 			latency := time.Since(start)
 			lastErr = err
 			c.recordDuration(ctx, req.Method, req.URL.Hostname(), 0, "transport_error", latency)
@@ -295,6 +310,9 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 
 		body, err := readBodyLimited(resp.Body, c.cfg.MaxResponseBodyBytes)
 		resp.Body.Close()
+		if attemptCancel != nil {
+			attemptCancel()
+		}
 		latency := time.Since(start)
 		errType := ""
 		if err != nil {

@@ -86,6 +86,11 @@ func (c Config) validate(hasAllocator bool) error {
 		return fmt.Errorf("snowflake: ttl (%s) must exceed renew_interval + safety_margin (%s)",
 			c.TTL, c.RenewInterval+c.SafetyMargin)
 	}
+	switch c.FailMode {
+	case "", "safe", "failsafe", "besteffort":
+	default:
+		return fmt.Errorf("snowflake: invalid fail_mode %q (want \"safe\" or \"besteffort\")", c.FailMode)
+	}
 	return nil
 }
 
@@ -153,8 +158,10 @@ type Manager struct {
 	leaseMu      sync.Mutex
 	leaseExpires time.Time
 
-	wg     sync.WaitGroup
-	cancel context.CancelFunc
+	lifecycleMu sync.Mutex
+	stopped     bool
+	wg          sync.WaitGroup
+	cancel      context.CancelFunc
 
 	metrics snowMetrics
 }
@@ -188,9 +195,16 @@ func (m *Manager) MustGenerate() int64 {
 	return v
 }
 
+func (m *Manager) openGateIfSafe(newLease time.Time) {
+	if !m.failSafe || time.Now().Add(m.safety).Before(newLease) {
+		m.gen.setOpen(true)
+	}
+}
+
 // tryRenew renews the lease with a bounded timeout. On success it extends the
-// lease and opens the gate; if the lease is definitively lost (renew reports we
-// no longer own it) it re-acquires a fresh worker ID.
+// lease and opens the gate (provided the lease still clears the safety margin);
+// if the lease is definitively lost (renew reports we no longer own it) it
+// immediately closes the fail-safe gate and re-acquires a fresh worker ID.
 func (m *Manager) tryRenew(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, m.renew)
 	defer cancel()
@@ -202,8 +216,9 @@ func (m *Manager) tryRenew(ctx context.Context) {
 	t0 := time.Now()
 	ok, err := m.allocator.Renew(rctx)
 	if err == nil && ok {
-		m.setLease(t0.Add(m.ttl))
-		m.gen.setOpen(true)
+		newLease := t0.Add(m.ttl)
+		m.setLease(newLease)
+		m.openGateIfSafe(newLease)
 		m.recordEvent("renewed")
 		return
 	}
@@ -212,7 +227,15 @@ func (m *Manager) tryRenew(ctx context.Context) {
 		m.recordEvent("renew_failed")
 		return // transient: watchdog closes the gate if the lease runs out
 	}
-	// Not the owner anymore: the lease was lost. Re-acquire a fresh worker ID.
+	// Not the owner anymore: the lease was definitively lost. Close the
+	// fail-safe gate immediately before attempting re-acquisition so we cannot
+	// mint IDs under a worker ID another node may already hold.
+	if m.failSafe {
+		m.setLease(time.Time{})
+		if m.gen.open.Swap(false) {
+			m.recordEvent("gate_closed")
+		}
+	}
 	m.logger.Warn(ctx, "snowflake lease lost, re-acquiring worker id")
 	m.recordEvent("lost")
 	m.reacquire(ctx)
@@ -242,9 +265,10 @@ func (m *Manager) reacquire(ctx context.Context) {
 		m.logger.Error(ctx, "snowflake re-acquire produced invalid worker id", log.F("error", err))
 		return
 	}
+	newLease := t0.Add(m.ttl)
 	m.gen.setSnowflake(sf)
-	m.setLease(t0.Add(m.ttl))
-	m.gen.setOpen(true)
+	m.setLease(newLease)
+	m.openGateIfSafe(newLease)
 	m.recordEvent("reacquired")
 	m.logger.Info(ctx, "snowflake worker id re-acquired", log.F("worker_id", wid))
 }

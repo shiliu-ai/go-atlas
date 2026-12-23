@@ -32,7 +32,7 @@ func extractTagName(fld reflect.StructField) string {
 		}
 		name, _, _ := strings.Cut(tag, ",")
 		if name == "-" {
-			return ""
+			continue
 		}
 		if name != "" {
 			return name

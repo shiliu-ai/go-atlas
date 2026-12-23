@@ -49,6 +49,25 @@ func TestWrap(t *testing.T) {
 	}
 }
 
+func TestWithCause_PreservesReasonAndSentinelMatch(t *testing.T) {
+	sentinel := New(CodeUnauthorized, "invalid token").WithReason("TOKEN_INVALID")
+	cause := fmt.Errorf("signature mismatch")
+	wrapped := sentinel.WithCause(cause)
+
+	if !Is(wrapped, sentinel) {
+		t.Fatalf("expected wrapped error to match reason-scoped sentinel")
+	}
+	if !Is(wrapped, ErrUnauthorized) {
+		t.Fatalf("expected wrapped error to match category sentinel ErrUnauthorized")
+	}
+	if !Is(wrapped, cause) {
+		t.Fatalf("expected wrapped error to unwrap to underlying cause")
+	}
+	if sentinel.Unwrap() != nil {
+		t.Fatal("WithCause must not mutate the original sentinel")
+	}
+}
+
 func TestWrapT(t *testing.T) {
 	cause := fmt.Errorf("timeout")
 	e := WrapT(CodeBadGateway, "error.upstream", cause, "svc-a")

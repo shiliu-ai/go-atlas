@@ -36,14 +36,21 @@ func DB(ctx context.Context, fallback *gorm.DB) *gorm.DB {
 	return NamedDB(ctx, DefaultName, fallback)
 }
 
-// NamedDB returns the active transaction for name stored in ctx if present;
-// otherwise it returns fallback bound to ctx (fallback.WithContext(ctx)).
+// NamedDB returns the active transaction for name stored in ctx (rebound to ctx
+// so inner spans and tighter deadlines propagate) if present; otherwise it
+// returns fallback bound to ctx (fallback.WithContext(ctx)).
 func NamedDB(ctx context.Context, name string, fallback *gorm.DB) *gorm.DB {
 	if tx := NamedTxFromContext(ctx, name); tx != nil {
-		return tx
+		if tx.Config == nil {
+			return tx
+		}
+		return tx.WithContext(ctx)
 	}
 	if fallback == nil {
 		return nil
+	}
+	if fallback.Config == nil {
+		return fallback
 	}
 	return fallback.WithContext(ctx)
 }

@@ -73,7 +73,13 @@ func newServerE(cfg serverConfig) (*server, error) {
 	}
 
 	if cfg.Mode != "" {
-		gin.SetMode(cfg.Mode)
+		switch cfg.Mode {
+		case gin.DebugMode, gin.ReleaseMode, gin.TestMode:
+			gin.SetMode(cfg.Mode)
+		default:
+			return nil, fmt.Errorf("atlas: invalid server.mode %q (want %q, %q, or %q)",
+				cfg.Mode, gin.DebugMode, gin.ReleaseMode, gin.TestMode)
+		}
 	}
 
 	engine := gin.New()

@@ -15,22 +15,34 @@ const (
 
 // WithTraceID stores trace ID in context.
 func WithTraceID(ctx context.Context, traceID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, traceIDKey, traceID)
 }
 
 // TraceIDFromContext extracts trace ID from context.
 func TraceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
 	v, _ := ctx.Value(traceIDKey).(string)
 	return v
 }
 
 // WithRequestID stores request ID in context.
 func WithRequestID(ctx context.Context, requestID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, requestIDKey, requestID)
 }
 
 // RequestIDFromContext extracts request ID from context.
 func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
 	v, _ := ctx.Value(requestIDKey).(string)
 	return v
 }
@@ -38,6 +50,9 @@ func RequestIDFromContext(ctx context.Context) string {
 // WithContextFields attaches extra log fields to the context.
 // These fields are automatically included in every log call that receives this context.
 func WithContextFields(ctx context.Context, fields ...Field) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	existing := ContextFields(ctx)
 	merged := make([]Field, len(existing), len(existing)+len(fields))
 	copy(merged, existing)
@@ -47,6 +62,9 @@ func WithContextFields(ctx context.Context, fields ...Field) context.Context {
 
 // ContextFields extracts log fields attached to the context.
 func ContextFields(ctx context.Context) []Field {
+	if ctx == nil {
+		return nil
+	}
 	v, _ := ctx.Value(fieldsKey).([]Field)
 	return v
 }
@@ -88,6 +106,9 @@ func RegisterExtractor(e ContextExtractor) {
 
 // ExtractFromContext runs all registered extractors and returns the combined fields.
 func ExtractFromContext(ctx context.Context) []Field {
+	if ctx == nil {
+		return nil
+	}
 	extractorsMu.RLock()
 	defer extractorsMu.RUnlock()
 

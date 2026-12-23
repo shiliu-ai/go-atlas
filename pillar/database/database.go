@@ -21,6 +21,7 @@ import (
 const (
 	DefaultName          = "default"
 	defaultSlowThreshold = 200 * time.Millisecond
+	defaultPingTimeout   = 5 * time.Second
 )
 
 // Config holds database configuration.
@@ -31,6 +32,7 @@ type Config struct {
 	MaxIdleConns  int           `mapstructure:"max_idle_conns"`
 	MaxLifetime   time.Duration `mapstructure:"max_lifetime"`
 	MaxIdleTime   time.Duration `mapstructure:"max_idle_time"`
+	PingTimeout   time.Duration `mapstructure:"ping_timeout"`
 	SlowThreshold time.Duration `mapstructure:"slow_threshold"`
 	EagerInit     bool          `mapstructure:"eager_init"`
 	ShowSQL       bool          `mapstructure:"show_sql"`
@@ -72,6 +74,24 @@ func (m *Manager) Names() []string {
 	return m.reg.Names()
 }
 
+// resolveLogLevel maps Atlas string log levels and the ShowSQL override onto
+// GORM's logger.LogLevel enum (Silent=1 < Error=2 < Warn=3 < Info=4).
+func resolveLogLevel(logLevel string, showSQL bool) logger.LogLevel {
+	lvl := logger.Silent
+	switch logLevel {
+	case "debug", "info":
+		lvl = logger.Info
+	case "warn":
+		lvl = logger.Warn
+	case "error":
+		lvl = logger.Error
+	}
+	if showSQL && lvl < logger.Info {
+		lvl = logger.Info
+	}
+	return lvl
+}
+
 // openDB creates a new gorm.DB from config.
 func openDB(name string, cfg Config, l log.Logger) (*gorm.DB, error) {
 	var dialector gorm.Dialector
@@ -86,19 +106,7 @@ func openDB(name string, cfg Config, l log.Logger) (*gorm.DB, error) {
 
 	gormCfg := &gorm.Config{}
 
-	// Map log level.
-	lvl := logger.Silent
-	switch cfg.LogLevel {
-	case "debug", "info":
-		lvl = logger.Info
-	case "warn":
-		lvl = logger.Warn
-	case "error":
-		lvl = logger.Error
-	}
-	if cfg.ShowSQL && lvl > logger.Info {
-		lvl = logger.Info
-	}
+	lvl := resolveLogLevel(cfg.LogLevel, cfg.ShowSQL)
 	if l == nil {
 		l = log.Global()
 	}
@@ -138,7 +146,14 @@ func openDB(name string, cfg Config, l log.Logger) (*gorm.DB, error) {
 		sqlDB.SetConnMaxIdleTime(cfg.MaxIdleTime)
 	}
 
-	if err := sqlDB.Ping(); err != nil {
+	pingTimeout := cfg.PingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = defaultPingTimeout
+	}
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), pingTimeout)
+	err = sqlDB.PingContext(pingCtx)
+	pingCancel()
+	if err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("database: ping: %w", err)
 	}

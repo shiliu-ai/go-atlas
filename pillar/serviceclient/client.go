@@ -268,7 +268,11 @@ func (c *Client) buildURL(path string, query url.Values) string {
 	}
 	u := c.baseURL + path
 	if len(query) > 0 {
-		u += "?" + query.Encode()
+		sep := "?"
+		if strings.Contains(u, "?") {
+			sep = "&"
+		}
+		u += sep + query.Encode()
 	}
 	return u
 }

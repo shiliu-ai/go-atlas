@@ -63,6 +63,9 @@ local ttl = redis.call('PTTL', KEYS[1])
 if ttl and ttl > 0 then
   redis.call('SET', KEYS[1], ARGV[1] .. body, 'PX', ttl)
   redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
+elseif ttl == 0 then
+  redis.call('SET', KEYS[1], ARGV[1] .. body, 'PX', 1)
+  redis.call('SET', KEYS[2], ARGV[2], 'PX', 1)
 else
   redis.call('SET', KEYS[1], ARGV[1] .. body)
   redis.call('SET', KEYS[2], ARGV[2])

@@ -136,6 +136,9 @@ func (t *TOSStorage) Exists(ctx context.Context, key string) (bool, error) {
 }
 
 func (t *TOSStorage) List(ctx context.Context, input *ListInput) (*ListOutput, error) {
+	if input == nil {
+		input = &ListInput{}
+	}
 	in := &tos.ListObjectsV2Input{
 		Bucket: t.bucket,
 	}
@@ -237,17 +240,17 @@ func wrapTOSError(err error) error {
 	// signal (a 403 could be AccessDenied, SignatureDoesNotMatch, etc.).
 	switch tos.Code(err) {
 	case "NoSuchKey", "NoSuchBucket":
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	case "AccessDenied":
-		return fmt.Errorf("%w: %v", ErrAccessDenied, err)
+		return fmt.Errorf("%w: %w", ErrAccessDenied, err)
 	}
 	// Fall back to HTTP status for errors without a parsed Code
 	// (e.g. UnexpectedStatusCodeError).
 	switch tos.StatusCode(err) {
 	case 404:
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	case 403:
-		return fmt.Errorf("%w: %v", ErrAccessDenied, err)
+		return fmt.Errorf("%w: %w", ErrAccessDenied, err)
 	}
 	return err
 }

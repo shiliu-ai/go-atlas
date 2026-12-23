@@ -106,6 +106,7 @@ func (m *Manager) Init(core *atlas.Core) error {
 	// the renewer/watchdog run (a static-style allocator's Renew is a harmless
 	// no-op). Otherwise build from config: static worker_id or a Redis allocator
 	// that reuses an injected client (WithRedisClient) or dials its own.
+	builtAllocator := false
 	switch {
 	case m.allocator != nil:
 		// use as-is
@@ -118,23 +119,43 @@ func (m *Manager) Init(core *atlas.Core) error {
 			return err
 		}
 		m.allocator = alloc
+		builtAllocator = true
 	}
 
+	cleanupAllocator := func(acquired bool) {
+		if !builtAllocator {
+			return
+		}
+		if acquired {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = m.allocator.Release(relCtx)
+			relCancel()
+		}
+		_ = m.allocator.Close()
+		m.allocator = nil
+	}
+
+	acquireTimeout := min(cfg.TTL, 10*time.Second)
+	acqCtx, acqCancel := context.WithTimeout(context.Background(), acquireTimeout)
 	t0 := time.Now()
-	wid, err := m.allocator.Acquire(context.Background())
+	wid, err := m.allocator.Acquire(acqCtx)
+	acqCancel()
 	if err != nil {
+		cleanupAllocator(false)
 		return fmt.Errorf("snowflake: %w", err)
 	}
 	sf, err := id.NewSnowflake(wid)
 	if err != nil {
+		cleanupAllocator(true)
 		return fmt.Errorf("snowflake: %w", err)
 	}
 	m.gen = &Generator{}
 	m.gen.setSnowflake(sf)
-	m.gen.setOpen(true)
 	// Anchor the lease estimate to before Acquire so it is never longer than the
 	// real Redis TTL (see Manager.tryRenew).
-	m.setLease(t0.Add(cfg.TTL))
+	newLease := t0.Add(cfg.TTL)
+	m.setLease(newLease)
+	m.openGateIfSafe(newLease)
 
 	mode := "static"
 	if !m.static {
@@ -146,16 +167,26 @@ func (m *Manager) Init(core *atlas.Core) error {
 }
 
 // Start launches lease renewal for the Redis allocator. Static allocation has
-// nothing to renew.
-func (m *Manager) Start(_ context.Context) error {
+// nothing to renew. Safe against concurrent Stop calls.
+func (m *Manager) Start(ctx context.Context) error {
 	if m.static {
 		return nil
 	}
-	loopCtx, cancel := context.WithCancel(context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.lifecycleMu.Lock()
+	if m.stopped || ctx.Err() != nil {
+		m.lifecycleMu.Unlock()
+		return nil
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
+	m.wg.Add(2)
+	m.lifecycleMu.Unlock()
 
 	// renewer: extend the lease on schedule (bounded), re-acquire if lost.
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		t := time.NewTicker(m.renew)
@@ -176,7 +207,6 @@ func (m *Manager) Start(_ context.Context) error {
 	if watchEvery <= 0 {
 		watchEvery = time.Second
 	}
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		t := time.NewTicker(watchEvery)
@@ -193,10 +223,17 @@ func (m *Manager) Start(_ context.Context) error {
 	return nil
 }
 
-// Stop stops renewal and releases the worker ID.
+// Stop stops renewal and releases the worker ID. Safe to call concurrently with
+// Start or more than once.
 func (m *Manager) Stop(ctx context.Context) error {
-	if m.cancel != nil {
-		m.cancel()
+	m.lifecycleMu.Lock()
+	m.stopped = true
+	cancel := m.cancel
+	m.cancel = nil
+	m.lifecycleMu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
 	m.wg.Wait() // ensure no renewal is in flight before releasing
 	if m.allocator == nil {

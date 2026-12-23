@@ -5,9 +5,12 @@ import (
 	"errors"
 	"time"
 
-	aerrors "github.com/shiliu-ai/go-atlas/aether/errors"
 	"github.com/shiliu-ai/go-atlas/aether/log"
 )
+
+// reuseRevokeTimeout bounds the detached family-revocation write triggered on
+// refresh-token replay so a client disconnect cannot abort revocation.
+const reuseRevokeTimeout = 5 * time.Second
 
 // ClaimsLoader re-reads a user's current state when their session is
 // refreshed. Returning an error aborts the refresh, which is how a
@@ -136,7 +139,7 @@ func (j *JWT) Refresh(ctx context.Context, refreshToken string) (*TokenPair, err
 	// come back.
 	policy, err := j.policies.lookup(rec.ClientID)
 	if err != nil {
-		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrClientUnregistered.Message(), err)
+		return nil, ErrClientUnregistered.WithCause(err)
 	}
 
 	familyStart := rec.FamilyIssuedAt
@@ -237,7 +240,12 @@ func (j *JWT) revokeFamilyOnReuse(ctx context.Context, rec RefreshRecord) {
 	if rec.FamilyID == "" {
 		return
 	}
-	err := j.store.RevokeFamily(ctx, rec.FamilyID, j.policies.maxRefreshTTL)
+	// Detach from incoming request cancellation so an attacker or client
+	// disconnecting right after triggering replay cannot abort family
+	// revocation, while keeping trace/log context values intact.
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reuseRevokeTimeout)
+	defer cancel()
+	err := j.store.RevokeFamily(revokeCtx, rec.FamilyID, j.policies.maxRefreshTTL)
 	if j.logger == nil {
 		return
 	}

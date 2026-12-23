@@ -32,9 +32,12 @@ func (a *Atlas) run(ctx context.Context) error {
 
 	// Start Pillars that implement Starter and user OnStart hooks.
 	errCh := make(chan error, len(a.registry.Pillars())+len(a.onStart)+1)
+	var bgWG sync.WaitGroup
 	for _, p := range a.registry.Pillars() {
 		if s, ok := p.(Starter); ok {
+			bgWG.Add(1)
 			go func(s Starter, name string) {
+				defer bgWG.Done()
 				defer func() {
 					if r := recover(); r != nil {
 						a.logger.Error(runCtx, "pillar panic recovered",
@@ -57,11 +60,10 @@ func (a *Atlas) run(ctx context.Context) error {
 			}(s, p.Name())
 		}
 	}
-	var onStartWG sync.WaitGroup
 	for i, hook := range a.onStart {
-		onStartWG.Add(1)
+		bgWG.Add(1)
 		go func(idx int, fn func(context.Context) error) {
-			defer onStartWG.Done()
+			defer bgWG.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					a.logger.Error(runCtx, "onStart hook panic recovered",
@@ -87,7 +89,7 @@ func (a *Atlas) run(ctx context.Context) error {
 	if err != nil {
 		a.logger.Error(ctx, "http server listen failed", log.F("error", err))
 		runCancel()
-		shutdownErr := a.shutdownWithWait(context.Background(), &onStartWG)
+		shutdownErr := a.shutdownWithWait(context.Background(), &bgWG)
 		return stderrors.Join(err, shutdownErr)
 	}
 
@@ -129,7 +131,7 @@ func (a *Atlas) run(ctx context.Context) error {
 	// shutdown timeout both observe it.
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	shutdownErr := a.shutdownWithWait(shutdownCtx, &onStartWG)
+	shutdownErr := a.shutdownWithWait(shutdownCtx, &bgWG)
 	return stderrors.Join(runErr, shutdownErr)
 }
 
@@ -140,8 +142,9 @@ func (a *Atlas) shutdown(ctx context.Context) error {
 	return a.shutdownWithWait(ctx, nil)
 }
 
-func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup) error {
+func (a *Atlas) shutdownWithWait(ctx context.Context, bgWG *sync.WaitGroup) error {
 	a.logger.Info(ctx, "atlas shutting down", log.F("name", a.name))
+	var shutdownErrs []error
 
 	// Refuse new traffic first so load balancers drain this instance via
 	// /readyz before the server stops.
@@ -168,11 +171,12 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 	// Stop HTTP server first.
 	if err := a.srv.shutdown(ctx); err != nil {
 		a.logger.Error(ctx, "server shutdown error", log.F("error", err))
+		shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: server shutdown: %w", err))
 	}
 
-	// Bound the remaining cleanup phase (waiting for OnStart hooks, running
-	// OnStop hooks, and stopping Pillars) so a wedged hook or exporter cannot
-	// stall shutdown indefinitely.
+	// Bound the remaining cleanup phase (waiting for Starter/OnStart goroutines,
+	// running OnStop hooks, and stopping Pillars) so a wedged hook or exporter
+	// cannot stall shutdown indefinitely.
 	cleanupTimeout := a.srv.cfg.ShutdownTimeout
 	if cleanupTimeout <= 0 {
 		cleanupTimeout = 10 * time.Second
@@ -180,18 +184,18 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, cleanupTimeout)
 	defer cleanupCancel()
 
-	// Wait for OnStart background hooks to exit cleanly before closing
-	// infrastructure Pillars (DB, Redis, etc.) they may still be flushing to.
-	if onStartWG != nil {
+	// Wait for Pillar Starters and OnStart background hooks to exit cleanly
+	// before stopping infrastructure Pillars (DB, Redis, etc.) they may use.
+	if bgWG != nil {
 		done := make(chan struct{})
 		go func() {
-			onStartWG.Wait()
+			bgWG.Wait()
 			close(done)
 		}()
 		select {
 		case <-done:
 		case <-cleanupCtx.Done():
-			a.logger.Warn(ctx, "onStart hooks did not exit before shutdown timeout; continuing shutdown")
+			a.logger.Warn(ctx, "background starters/hooks did not exit before shutdown timeout; continuing shutdown")
 		}
 	}
 
@@ -207,6 +211,7 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 						log.F("error", r),
 						log.F("stack", string(debug.Stack())),
 					)
+					shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: onStop hook %d panicked: %v", idx, r))
 				}
 			}()
 			if err := fn(cleanupCtx); err != nil {
@@ -214,21 +219,36 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 					log.F("hook_index", idx),
 					log.F("error", err),
 				)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: onStop hook %d: %w", idx, err))
 			}
 		}(i)
 	}
 
-	// Stop Pillars in reverse order.
+	// Stop Pillars in reverse order, recovering panics so one failing Pillar
+	// cannot skip cleanup of earlier infrastructure Pillars.
 	pillars := a.registry.Pillars()
 	for i := len(pillars) - 1; i >= 0; i-- {
 		p := pillars[i]
-		a.logger.Info(cleanupCtx, "stopping pillar", log.F("pillar", p.Name()))
-		if err := p.Stop(cleanupCtx); err != nil {
-			a.logger.Error(cleanupCtx, "pillar stop error",
-				log.F("pillar", p.Name()),
-				log.F("error", err),
-			)
-		}
+		func(p Pillar) {
+			defer func() {
+				if r := recover(); r != nil {
+					a.logger.Error(cleanupCtx, "pillar stop panic recovered",
+						log.F("pillar", p.Name()),
+						log.F("error", r),
+						log.F("stack", string(debug.Stack())),
+					)
+					shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: stop pillar %q panicked: %v", p.Name(), r))
+				}
+			}()
+			a.logger.Info(cleanupCtx, "stopping pillar", log.F("pillar", p.Name()))
+			if err := p.Stop(cleanupCtx); err != nil {
+				a.logger.Error(cleanupCtx, "pillar stop error",
+					log.F("pillar", p.Name()),
+					log.F("error", err),
+				)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: stop pillar %q: %w", p.Name(), err))
+			}
+		}(p)
 	}
 
 	// Stop rate limiter cleanup goroutine if active.
@@ -240,11 +260,12 @@ func (a *Atlas) shutdownWithWait(ctx context.Context, onStartWG *sync.WaitGroup)
 	if closer, ok := a.rateLimiter.(io.Closer); ok {
 		if err := closer.Close(); err != nil {
 			a.logger.Error(ctx, "rate limiter close error", log.F("error", err))
+			shutdownErrs = append(shutdownErrs, fmt.Errorf("atlas: rate limiter close: %w", err))
 		}
 	}
 
 	a.logger.Info(ctx, "atlas stopped", log.F("name", a.name))
-	return nil
+	return stderrors.Join(shutdownErrs...)
 }
 
 // startupSummaryFields builds the structured fields logged once the HTTP

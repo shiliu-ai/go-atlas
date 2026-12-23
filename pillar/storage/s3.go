@@ -5,13 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 // S3Config holds S3-compatible storage configuration.
@@ -39,14 +44,19 @@ type S3Storage struct {
 	bucket       string
 }
 
-// NewS3 creates a new S3-compatible storage client.
+// NewS3 creates a new S3-compatible storage client. When AccessKeyID and
+// SecretAccessKey are both empty, AWS SDK v2's default credential chain
+// (IRSA, EC2 IMDS, environment variables, shared config) is used.
 func NewS3(ctx context.Context, cfg S3Config) (*S3Storage, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
+	loadOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cfg.Region),
-		awsconfig.WithCredentialsProvider(
+	}
+	if cfg.AccessKeyID != "" || cfg.SecretAccessKey != "" {
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
-		),
-	)
+		))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: load aws config: %w", err)
 	}
@@ -141,6 +151,9 @@ func (s *S3Storage) Exists(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *S3Storage) List(ctx context.Context, input *ListInput) (*ListOutput, error) {
+	if input == nil {
+		input = &ListInput{}
+	}
 	in := &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),
 	}
@@ -184,10 +197,21 @@ func (s *S3Storage) List(ctx context.Context, input *ListInput) (*ListOutput, er
 func (s *S3Storage) Copy(ctx context.Context, srcKey, dstKey string) error {
 	_, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket:     aws.String(s.bucket),
-		CopySource: aws.String(s.bucket + "/" + srcKey),
+		CopySource: aws.String(escapeS3CopySource(s.bucket, srcKey)),
 		Key:        aws.String(dstKey),
 	})
 	return wrapS3Error(err)
+}
+
+// escapeS3CopySource URL-encodes each path segment of bucket/srcKey per the S3
+// CopyObject specification so keys containing spaces, '+', '%', '#', '?', or
+// UTF-8 characters copy reliably.
+func escapeS3CopySource(bucket, key string) string {
+	parts := strings.Split(strings.TrimPrefix(key, "/"), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return url.PathEscape(bucket) + "/" + strings.Join(parts, "/")
 }
 
 func (s *S3Storage) SignURL(ctx context.Context, key string, expire time.Duration) (string, error) {
@@ -235,8 +259,27 @@ func wrapS3Error(err error) error {
 	}
 	var notFound *types.NotFound
 	var noSuchKey *types.NoSuchKey
-	if errors.As(err, &notFound) || errors.As(err, &noSuchKey) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	var noSuchBucket *types.NoSuchBucket
+	if errors.As(err, &notFound) || errors.As(err, &noSuchKey) || errors.As(err, &noSuchBucket) {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NotFound", "NoSuchKey", "NoSuchBucket":
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		case "AccessDenied", "Forbidden":
+			return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+		}
+	}
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		switch respErr.HTTPStatusCode() {
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+		}
 	}
 	return err
 }

@@ -77,7 +77,10 @@ func WithClaimsLoader(loader ClaimsLoader) Option {
 }
 
 // Ensure interface compliance.
-var _ atlas.Pillar = (*JWT)(nil)
+var (
+	_ atlas.Pillar        = (*JWT)(nil)
+	_ atlas.HealthChecker = (*JWT)(nil)
+)
 
 func (j *JWT) Name() string { return "auth" }
 
@@ -150,6 +153,17 @@ func (j *JWT) Init(core *atlas.Core) error {
 		}
 	}
 	return nil
+}
+
+// Health checks connectivity to the standalone Redis store owned by this
+// Pillar. Shared Redis clients (injected via WithSharedRedis / WithRedisClient)
+// are probed by their owning Pillar; stateless and memory stores are always
+// healthy.
+func (j *JWT) Health(ctx context.Context) error {
+	if j.ownedClient == nil {
+		return nil
+	}
+	return j.ownedClient.Ping(ctx).Err()
 }
 
 // Stop closes the Redis client this Pillar dialled for itself. A client

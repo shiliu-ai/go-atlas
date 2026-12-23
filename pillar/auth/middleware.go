@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	aerrors "github.com/shiliu-ai/go-atlas/aether/errors"
 	"github.com/shiliu-ai/go-atlas/aether/log"
 	"github.com/shiliu-ai/go-atlas/aether/response"
 )
@@ -69,10 +68,10 @@ func (j *JWT) checkRevocation(ctx context.Context, claims *Claims) error {
 	revoked, err := j.revoked(ctx, claims.SessionID, claims.UserID, claimsIssuedAt(claims))
 	if err != nil {
 		if !j.cfg.RevocationFailOpen {
-			// Keep the cause: the client sees the generic sentinel, but a
-			// 503 with no reason in the log makes an outage far harder to
-			// tell apart from a misconfiguration.
-			return aerrors.Wrap(aerrors.CodeServiceUnavail, ErrStoreUnavailable.Message(), err)
+			// Keep the cause and sentinel Reason so callers matching
+			// errors.Is(err, auth.ErrStoreUnavailable) see it while logs keep
+			// the underlying backend failure.
+			return ErrStoreUnavailable.WithCause(err)
 		}
 		if j.logger != nil {
 			j.logger.Error(ctx, "revocation check failed, allowing request (revocation_fail_open)",

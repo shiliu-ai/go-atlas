@@ -68,21 +68,25 @@ func (g *gormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 	}
 
 	elapsed := time.Since(begin)
-	sql, rows := fc()
-	fields := []log.Field{
-		log.F("latency_ms", float64(elapsed)/float64(time.Millisecond)),
-		log.F("rows", rows),
-		log.F("sql", sql),
+	logFields := func() []log.Field {
+		sql, rows := fc()
+		return []log.Field{
+			log.F("latency_ms", float64(elapsed)/float64(time.Millisecond)),
+			log.F("rows", rows),
+			log.F("sql", truncateSQL(sql, maxTracedSQLLen)),
+		}
 	}
 
+	// Evaluate fc() lazily only when a branch actually logs, avoiding expensive
+	// SQL interpolation on every fast successful query in production.
 	switch {
 	case err != nil && g.level >= logger.Error &&
 		!(g.ignoreRecordNotFoundError && errors.Is(err, logger.ErrRecordNotFound)):
-		g.logger.Error(ctx, err.Error(), fields...)
+		g.logger.Error(ctx, err.Error(), logFields()...)
 	case g.slowThreshold > 0 && elapsed > g.slowThreshold && g.level >= logger.Warn:
-		g.logger.Warn(ctx, "slow sql", fields...)
+		g.logger.Warn(ctx, "slow sql", logFields()...)
 	case g.level >= logger.Info:
-		g.logger.Info(ctx, "sql", fields...)
+		g.logger.Info(ctx, "sql", logFields()...)
 	}
 }
 

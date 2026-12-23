@@ -3,12 +3,14 @@ package sms
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
-	tcerrors "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/errors"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/profile"
 	tcsms "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/sms/v20210111"
 )
+
+const defaultTencentTimeout = 15 * time.Second
 
 // TencentSMS implements SMS using Tencent Cloud SMS service.
 type TencentSMS struct {
@@ -18,12 +20,26 @@ type TencentSMS struct {
 
 // NewTencent creates a new Tencent Cloud SMS client.
 func NewTencent(cfg TencentConfig) (*TencentSMS, error) {
+	if cfg.SecretID == "" || cfg.SecretKey == "" {
+		return nil, fmt.Errorf("sms/tencent: secret_id and secret_key are required")
+	}
+	if cfg.AppID == "" {
+		return nil, fmt.Errorf("sms/tencent: app_id is required")
+	}
 	if cfg.Region == "" {
 		cfg.Region = "ap-guangzhou"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultTencentTimeout
 	}
 
 	credential := common.NewCredential(cfg.SecretID, cfg.SecretKey)
 	cpf := profile.NewClientProfile()
+	reqTimeout := int((cfg.Timeout + time.Second - 1) / time.Second)
+	if reqTimeout < 1 {
+		reqTimeout = 1
+	}
+	cpf.HttpProfile.ReqTimeout = reqTimeout
 
 	client, err := tcsms.NewClient(credential, cfg.Region, cpf)
 	if err != nil {
@@ -59,10 +75,7 @@ func (t *TencentSMS) Send(ctx context.Context, req *SendRequest) error {
 
 	response, err := t.client.SendSmsWithContext(ctx, request)
 	if err != nil {
-		if sdkErr, ok := err.(*tcerrors.TencentCloudSDKError); ok {
-			return fmt.Errorf("%w: [%s] %s", ErrProviderError, sdkErr.GetCode(), sdkErr.GetMessage())
-		}
-		return fmt.Errorf("%w: %v", ErrProviderError, err)
+		return fmt.Errorf("%w: %w", ErrProviderError, err)
 	}
 
 	// Check per-number send status.

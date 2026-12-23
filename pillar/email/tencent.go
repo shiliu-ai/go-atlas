@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
-	tcerrors "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/errors"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/profile"
 	tcses "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/ses/v20201002"
 )
+
+const defaultTencentTimeout = 15 * time.Second
 
 // TencentEmail implements Email using Tencent Cloud SES.
 type TencentEmail struct {
@@ -21,12 +23,23 @@ type TencentEmail struct {
 
 // NewTencent creates a new Tencent Cloud SES email client.
 func NewTencent(cfg TencentConfig) (Email, error) {
+	if cfg.SecretID == "" || cfg.SecretKey == "" {
+		return nil, fmt.Errorf("email/tencent: secret_id and secret_key are required")
+	}
 	if cfg.Region == "" {
 		cfg.Region = "ap-hongkong"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultTencentTimeout
 	}
 
 	credential := common.NewCredential(cfg.SecretID, cfg.SecretKey)
 	cpf := profile.NewClientProfile()
+	reqTimeout := int((cfg.Timeout + time.Second - 1) / time.Second)
+	if reqTimeout < 1 {
+		reqTimeout = 1
+	}
+	cpf.HttpProfile.ReqTimeout = reqTimeout
 
 	client, err := tcses.NewClient(credential, cfg.Region, cpf)
 	if err != nil {
@@ -72,7 +85,11 @@ func (t *TencentEmail) Send(ctx context.Context, req *SendRequest) error {
 		if err != nil {
 			return fmt.Errorf("email/tencent: invalid template ID %q: %w", templateID, err)
 		}
-		templateData, err := json.Marshal(req.TemplateData)
+		data := req.TemplateData
+		if data == nil {
+			data = map[string]string{}
+		}
+		templateData, err := json.Marshal(data)
 		if err != nil {
 			return fmt.Errorf("email/tencent: marshal template data: %w", err)
 		}
@@ -116,10 +133,7 @@ func (t *TencentEmail) Send(ctx context.Context, req *SendRequest) error {
 
 	_, err := t.client.SendEmailWithContext(ctx, request)
 	if err != nil {
-		if sdkErr, ok := err.(*tcerrors.TencentCloudSDKError); ok {
-			return fmt.Errorf("%w: [%s] %s", ErrProviderError, sdkErr.GetCode(), sdkErr.GetMessage())
-		}
-		return fmt.Errorf("%w: %v", ErrProviderError, err)
+		return fmt.Errorf("%w: %w", ErrProviderError, err)
 	}
 
 	return nil

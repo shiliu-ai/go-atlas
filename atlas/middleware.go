@@ -248,6 +248,10 @@ func requestIDMiddleware() gin.HandlerFunc {
 		requestID := c.GetHeader(headerRequestID)
 		if requestID == "" {
 			requestID = uuid.New().String()
+			// Populate the incoming request header so downstream middleware
+			// (such as serviceclient.ForwardHeaders) propagates edge-generated
+			// request IDs across service boundaries.
+			c.Request.Header.Set(headerRequestID, requestID)
 		}
 		c.Header(headerRequestID, requestID)
 
@@ -584,6 +588,10 @@ func (s *memStore) Allow(ctx context.Context, key string) (bool, error) {
 	return d.Allowed, err
 }
 
+// maxMemRateLimitBuckets caps the in-memory rate-limit map size to prevent
+// unbounded memory growth under IP-spoofing or DDoS floods. Var for tests.
+var maxMemRateLimitBuckets = 100_000
+
 // AllowDecision implements DetailedRateLimiter for the local in-memory store.
 func (s *memStore) AllowDecision(_ context.Context, key string) (RateLimitDecision, error) {
 	s.mu.Lock()
@@ -591,6 +599,23 @@ func (s *memStore) AllowDecision(_ context.Context, key string) (RateLimitDecisi
 
 	now := time.Now()
 	b, ok := s.buckets[key]
+	if !ok {
+		if len(s.buckets) >= maxMemRateLimitBuckets {
+			for k, existing := range s.buckets {
+				if now.Sub(existing.lastReset) >= s.window {
+					delete(s.buckets, k)
+				}
+			}
+			if len(s.buckets) >= maxMemRateLimitBuckets {
+				return RateLimitDecision{
+					Allowed:    false,
+					Limit:      s.rate,
+					Remaining:  0,
+					ResetAfter: s.window,
+				}, nil
+			}
+		}
+	}
 	if !ok || now.Sub(b.lastReset) >= s.window {
 		rem := s.rate - 1
 		if rem < 0 {

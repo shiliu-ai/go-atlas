@@ -9,13 +9,17 @@ import (
 	"mime"
 	"mime/multipart"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"net/textproto"
 	"strings"
 	"time"
 )
 
-const defaultSMTPTimeout = 30 * time.Second
+const (
+	defaultSMTPTimeout = 30 * time.Second
+	base64LineLength   = 76
+)
 
 // smtpClient implements Email using SMTP.
 type smtpClient struct {
@@ -207,10 +211,23 @@ func (s *smtpClient) sendSMTP(ctx context.Context, addr string, auth smtp.Auth, 
 			return fmt.Errorf("email/smtp: auth: %w", err)
 		}
 	}
-	if err = client.Mail(from); err != nil {
+	envelopeFrom, err := extractEnvelopeAddress(from)
+	if err != nil {
+		return fmt.Errorf("email/smtp: invalid from address: %w", err)
+	}
+	envelopeTo := make([]string, 0, len(to))
+	for _, rcpt := range to {
+		addrOnly, perr := extractEnvelopeAddress(rcpt)
+		if perr != nil {
+			return fmt.Errorf("email/smtp: invalid recipient %q: %w", rcpt, perr)
+		}
+		envelopeTo = append(envelopeTo, addrOnly)
+	}
+
+	if err = client.Mail(envelopeFrom); err != nil {
 		return fmt.Errorf("email/smtp: mail from: %w", err)
 	}
-	for _, rcpt := range to {
+	for _, rcpt := range envelopeTo {
 		if err = client.Rcpt(rcpt); err != nil {
 			return fmt.Errorf("email/smtp: rcpt %q: %w", rcpt, err)
 		}
@@ -237,6 +254,52 @@ func (s *smtpClient) collectRecipients(req *SendRequest) []string {
 	recipients = append(recipients, req.Cc...)
 	recipients = append(recipients, req.Bcc...)
 	return recipients
+}
+
+// extractEnvelopeAddress returns the bare RFC 5321 address (e.g.
+// "noreply@example.com") from either a bare address or a display-name address
+// ("Atlas <noreply@example.com>") for SMTP MAIL FROM / RCPT TO commands.
+func extractEnvelopeAddress(raw string) (string, error) {
+	parsed, err := mail.ParseAddress(raw)
+	if err != nil {
+		return "", err
+	}
+	return parsed.Address, nil
+}
+
+// writeWrappedBase64 encodes data as base64 wrapped at 76-character CRLF lines
+// per RFC 2045 §6.8 so large bodies and attachments never violate RFC 5322's
+// 998-octet line limit.
+func writeWrappedBase64(dst *bytes.Buffer, data []byte) {
+	encoded := base64.StdEncoding.EncodeToString(data)
+	for len(encoded) > base64LineLength {
+		dst.WriteString(encoded[:base64LineLength])
+		dst.WriteString("\r\n")
+		encoded = encoded[base64LineLength:]
+	}
+	if len(encoded) > 0 {
+		dst.WriteString(encoded)
+		dst.WriteString("\r\n")
+	}
+}
+
+func formatBase64Wrapped(data []byte) []byte {
+	var b bytes.Buffer
+	writeWrappedBase64(&b, data)
+	return b.Bytes()
+}
+
+// formatAttachmentDisposition formats a Content-Disposition header using
+// RFC 6266 / RFC 2231 encoding so non-ASCII filenames (e.g. UTF-8) are handled
+// properly by mail clients.
+func formatAttachmentDisposition(filename string) string {
+	if filename == "" {
+		return "attachment"
+	}
+	if v := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); v != "" {
+		return v
+	}
+	return fmt.Sprintf("attachment; filename=%q", filename)
 }
 
 // encodeHeader encodes a header value using RFC 2047 if it contains non-ASCII characters.
@@ -272,7 +335,7 @@ func (s *smtpClient) buildMessage(from string, req *SendRequest) []byte {
 		// Simple message without attachments.
 		fmt.Fprintf(&buf, "Content-Type: %s; charset=UTF-8\r\n", contentType)
 		buf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
-		buf.WriteString(base64.StdEncoding.EncodeToString([]byte(req.Body)))
+		writeWrappedBase64(&buf, []byte(req.Body))
 	} else {
 		// Multipart message with attachments.
 		writer := multipart.NewWriter(&buf)
@@ -283,7 +346,7 @@ func (s *smtpClient) buildMessage(from string, req *SendRequest) []byte {
 		bodyHeader.Set("Content-Type", fmt.Sprintf("%s; charset=UTF-8", contentType))
 		bodyHeader.Set("Content-Transfer-Encoding", "base64")
 		bodyPart, _ := writer.CreatePart(bodyHeader)
-		bodyPart.Write([]byte(base64.StdEncoding.EncodeToString([]byte(req.Body))))
+		_, _ = bodyPart.Write(formatBase64Wrapped([]byte(req.Body)))
 
 		// Attachment parts
 		for _, att := range req.Attachments {
@@ -294,12 +357,12 @@ func (s *smtpClient) buildMessage(from string, req *SendRequest) []byte {
 			}
 			attHeader.Set("Content-Type", mimeType)
 			attHeader.Set("Content-Transfer-Encoding", "base64")
-			attHeader.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", att.Filename))
+			attHeader.Set("Content-Disposition", formatAttachmentDisposition(att.Filename))
 			attPart, _ := writer.CreatePart(attHeader)
-			attPart.Write([]byte(base64.StdEncoding.EncodeToString(att.Content)))
+			_, _ = attPart.Write(formatBase64Wrapped(att.Content))
 		}
 
-		writer.Close()
+		_ = writer.Close()
 	}
 
 	return buf.Bytes()

@@ -2,9 +2,10 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"net/http"
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
@@ -100,6 +101,9 @@ func (o *OSSStorage) Exists(ctx context.Context, key string) (bool, error) {
 }
 
 func (o *OSSStorage) List(ctx context.Context, input *ListInput) (*ListOutput, error) {
+	if input == nil {
+		input = &ListInput{}
+	}
 	in := &oss.ListObjectsV2Request{
 		Bucket: oss.Ptr(o.bucket),
 	}
@@ -193,12 +197,20 @@ func wrapOSSError(err error) error {
 	if err == nil {
 		return nil
 	}
-	errMsg := err.Error()
-	if strings.Contains(errMsg, "NoSuchKey") || strings.Contains(errMsg, "StatusCode=404") {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
-	}
-	if strings.Contains(errMsg, "AccessDenied") || strings.Contains(errMsg, "StatusCode=403") {
-		return fmt.Errorf("%w: %v", ErrAccessDenied, err)
+	var svcErr *oss.ServiceError
+	if errors.As(err, &svcErr) {
+		switch svcErr.Code {
+		case "NoSuchKey", "NoSuchBucket":
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		case "AccessDenied":
+			return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+		}
+		switch svcErr.StatusCode {
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+		}
 	}
 	return err
 }

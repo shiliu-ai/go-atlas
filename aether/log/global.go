@@ -7,8 +7,13 @@ import (
 
 var global atomic.Pointer[Logger]
 
-// SetGlobal sets the global logger. Safe for concurrent use.
+// SetGlobal sets the global logger. Passing nil resets to the lazy default.
+// Safe for concurrent use.
 func SetGlobal(l Logger) {
+	if l == nil {
+		global.Store(nil)
+		return
+	}
 	global.Store(&l)
 }
 

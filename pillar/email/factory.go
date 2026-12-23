@@ -28,12 +28,13 @@ type SMTPConfig struct {
 
 // TencentConfig holds Tencent Cloud SES configuration.
 type TencentConfig struct {
-	SecretID   string `mapstructure:"secret_id"`
-	SecretKey  string `mapstructure:"secret_key"`
-	From       string `mapstructure:"from"`        // Sender address (must be verified in SES console)
-	TemplateID string `mapstructure:"template_id"` // Default template ID
-	Subject    string `mapstructure:"subject"`     // Default subject line (required by SES even in template mode)
-	Region     string `mapstructure:"region"`      // Default: "ap-hongkong"
+	SecretID   string        `mapstructure:"secret_id"`
+	SecretKey  string        `mapstructure:"secret_key"`
+	From       string        `mapstructure:"from"`        // Sender address (must be verified in SES console)
+	TemplateID string        `mapstructure:"template_id"` // Default template ID
+	Subject    string        `mapstructure:"subject"`     // Default subject line (required by SES even in template mode)
+	Region     string        `mapstructure:"region"`      // Default: "ap-hongkong"
+	Timeout    time.Duration `mapstructure:"timeout"`     // HTTP request timeout, defaults to 15s
 }
 
 // newEmail creates an Email instance based on the driver specified in Config.

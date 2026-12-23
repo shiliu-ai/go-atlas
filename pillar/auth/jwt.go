@@ -204,6 +204,9 @@ type TokenPair struct {
 // Pass WithClient to issue the session under a client's own lifetimes
 // from auth.clients; without it the top-level defaults apply.
 func (j *JWT) GeneratePair(ctx context.Context, userID string, metadata map[string]any, opts ...IssueOption) (*TokenPair, error) {
+	if userID == "" {
+		return nil, fmt.Errorf("auth: userID is required")
+	}
 	var o issueOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -220,6 +223,9 @@ func (j *JWT) GeneratePair(ctx context.Context, userID string, metadata map[stri
 // state, so the resulting token cannot be revoked before it expires — use
 // it for short-lived machine-to-machine credentials, not for user sessions.
 func (j *JWT) GenerateAccess(userID string, metadata map[string]any) (string, error) {
+	if userID == "" {
+		return "", fmt.Errorf("auth: userID is required")
+	}
 	now := time.Now()
 	return j.signToken(userID, metadata, TokenTypeAccess, "", uuid.NewString(), now, now.Add(j.cfg.AccessExpire))
 }
@@ -275,7 +281,7 @@ func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
 
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, j.keys.keyfunc, opts...)
 	if err != nil {
-		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrTokenInvalid.Message(), err)
+		return nil, ErrTokenInvalid.WithCause(err)
 	}
 	claims, ok := token.Claims.(*Claims)
 	if !ok || !token.Valid {
@@ -285,7 +291,7 @@ func (j *JWT) parse(tokenStr string, want string) (*Claims, error) {
 	// jwt/v5 has no multi-issuer option; the outcome is the parser's, see
 	// checkIssuer.
 	if err := j.checkIssuer(claims); err != nil {
-		return nil, aerrors.Wrap(aerrors.CodeUnauthorized, ErrTokenInvalid.Message(), err)
+		return nil, ErrTokenInvalid.WithCause(err)
 	}
 	if claims.UserID == "" {
 		return nil, ErrTokenInvalid

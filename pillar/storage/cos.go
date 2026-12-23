@@ -2,8 +2,10 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,9 +25,11 @@ type COSConfig struct {
 
 // COSStorage implements Storage using Tencent Cloud COS.
 type COSStorage struct {
-	client    *cos.Client
-	cfg       COSConfig
-	bucketURL *url.URL
+	client     *cos.Client
+	httpClient *http.Client
+	serviceURL *url.URL
+	cfg        COSConfig
+	bucketURL  *url.URL
 }
 
 // NewCOS creates a new Tencent Cloud COS storage client.
@@ -44,25 +48,46 @@ func NewCOS(cfg COSConfig) (*COSStorage, error) {
 	}
 
 	timeout := cfg.Timeout
-	if timeout == 0 {
+	if timeout <= 0 {
 		timeout = 30 * time.Second
+	}
+	dialTimeout := min(timeout, 10*time.Second)
+
+	// Place timeouts on the transport (dial / TLS / response header) rather
+	// than http.Client.Timeout so streaming large Get/Put transfers are not
+	// aborted mid-body after 30s; callers still bound total time via ctx.
+	baseTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   dialTimeout,
+		ResponseHeaderTimeout: timeout,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+	}
+
+	httpClient := &http.Client{
+		Transport: &cos.AuthorizationTransport{
+			SecretID:  cfg.SecretID,
+			SecretKey: cfg.SecretKey,
+			Transport: baseTransport,
+		},
 	}
 
 	client := cos.NewClient(
 		&cos.BaseURL{BucketURL: bucketURL, ServiceURL: serviceURL},
-		&http.Client{
-			Timeout: timeout,
-			Transport: &cos.AuthorizationTransport{
-				SecretID:  cfg.SecretID,
-				SecretKey: cfg.SecretKey,
-			},
-		},
+		httpClient,
 	)
 
 	return &COSStorage{
-		client:    client,
-		cfg:       cfg,
-		bucketURL: bucketURL,
+		client:     client,
+		httpClient: httpClient,
+		serviceURL: serviceURL,
+		cfg:        cfg,
+		bucketURL:  bucketURL,
 	}, nil
 }
 
@@ -115,6 +140,9 @@ func (c *COSStorage) Exists(ctx context.Context, key string) (bool, error) {
 }
 
 func (c *COSStorage) List(ctx context.Context, input *ListInput) (*ListOutput, error) {
+	if input == nil {
+		input = &ListInput{}
+	}
 	opt := &cos.BucketGetOptions{
 		Prefix:    input.Prefix,
 		Marker:    input.Marker,
@@ -172,38 +200,45 @@ func (c *COSStorage) SignPutURL(ctx context.Context, key string, contentType str
 	return presignedURL.String(), nil
 }
 
+// WithBucket returns a new COSStorage bound to bucket while reusing the
+// existing http.Client and connection pool. bucket may be either a bucket name
+// (rewriting "<old>-<appid>.cos.<region>..." to "<bucket>-<appid>.cos.<region>...")
+// or a full URL ("https://...").
 func (c *COSStorage) WithBucket(bucket string) Storage {
-	// COS bucket URL format: https://<bucket>-<appid>.cos.<region>.myqcloud.com
-	// Extract appid and region from existing URL, replace bucket name.
-	host := c.bucketURL.Host
-	// host = "<bucket>-<appid>.cos.<region>.myqcloud.com"
-	parts := strings.SplitN(host, ".cos.", 2)
-	if len(parts) != 2 {
-		// fallback: cannot parse, return a copy with new bucket in URL
-		newCfg := c.cfg
-		newCfg.BucketURL = strings.Replace(c.cfg.BucketURL, c.bucketURL.Host, bucket+".cos."+host, 1)
-		s, err := NewCOS(newCfg)
-		if err != nil {
-			panic(fmt.Sprintf("storage: WithBucket(%q): %v", bucket, err))
+	var newURL *url.URL
+	if strings.Contains(bucket, "://") {
+		if parsed, err := url.Parse(bucket); err == nil && parsed.Host != "" {
+			newURL = parsed
 		}
-		return s
 	}
-	// parts[0] = "<bucket>-<appid>", parts[1] = "<region>.myqcloud.com"
-	bucketAppID := parts[0]
-	// find last "-" to separate bucket from appid
-	idx := strings.LastIndex(bucketAppID, "-")
-	if idx < 0 {
-		panic(fmt.Sprintf("storage: WithBucket(%q): cannot parse appid from host %q", bucket, host))
+	if newURL == nil {
+		cloned := *c.bucketURL
+		host := c.bucketURL.Host
+		if parts := strings.SplitN(host, ".cos.", 2); len(parts) == 2 {
+			bucketAppID := parts[0]
+			if idx := strings.LastIndex(bucketAppID, "-"); idx >= 0 {
+				appID := bucketAppID[idx+1:]
+				cloned.Host = fmt.Sprintf("%s-%s.cos.%s", bucket, appID, parts[1])
+			} else {
+				cloned.Host = fmt.Sprintf("%s.cos.%s", bucket, parts[1])
+			}
+		} else if dot := strings.IndexByte(host, '.'); dot >= 0 {
+			cloned.Host = bucket + host[dot:]
+		} else {
+			cloned.Host = bucket
+		}
+		newURL = &cloned
 	}
-	appID := bucketAppID[idx+1:]
-	newHost := fmt.Sprintf("%s-%s.cos.%s", bucket, appID, parts[1])
+
 	newCfg := c.cfg
-	newCfg.BucketURL = fmt.Sprintf("%s://%s", c.bucketURL.Scheme, newHost)
-	s, err := NewCOS(newCfg)
-	if err != nil {
-		panic(fmt.Sprintf("storage: WithBucket(%q): %v", bucket, err))
+	newCfg.BucketURL = newURL.String()
+	return &COSStorage{
+		client:     cos.NewClient(&cos.BaseURL{BucketURL: newURL, ServiceURL: c.serviceURL}, c.httpClient),
+		httpClient: c.httpClient,
+		serviceURL: c.serviceURL,
+		cfg:        newCfg,
+		bucketURL:  newURL,
 	}
-	return s
 }
 
 func (c *COSStorage) Ping(ctx context.Context) error {
@@ -215,12 +250,22 @@ func wrapCOSError(err error) error {
 	if err == nil {
 		return nil
 	}
-	errMsg := err.Error()
-	if strings.Contains(errMsg, "NoSuchKey") || strings.Contains(errMsg, "404") {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
-	}
-	if strings.Contains(errMsg, "AccessDenied") || strings.Contains(errMsg, "403") {
-		return fmt.Errorf("%w: %v", ErrAccessDenied, err)
+	var cosErr *cos.ErrorResponse
+	if errors.As(err, &cosErr) {
+		switch cosErr.Code {
+		case "NoSuchKey", "NoSuchBucket":
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		case "AccessDenied":
+			return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+		}
+		if cosErr.Response != nil {
+			switch cosErr.Response.StatusCode {
+			case http.StatusNotFound:
+				return fmt.Errorf("%w: %w", ErrNotFound, err)
+			case http.StatusForbidden:
+				return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+			}
+		}
 	}
 	return err
 }

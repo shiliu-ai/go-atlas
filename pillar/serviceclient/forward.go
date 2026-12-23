@@ -5,6 +5,8 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/shiliu-ai/go-atlas/aether/log"
 )
 
 // contextKeyType is an unexported type used for context values.
@@ -43,6 +45,11 @@ func ForwardHeaders(extra ...string) gin.HandlerFunc {
 		for _, key := range extra {
 			if v := c.GetHeader(key); v != "" {
 				headers.Set(key, v)
+			}
+		}
+		if headers.Get("X-Request-ID") == "" {
+			if reqID := log.RequestIDFromContext(c.Request.Context()); reqID != "" {
+				headers.Set("X-Request-ID", reqID)
 			}
 		}
 		ctx := context.WithValue(c.Request.Context(), headersKey, headers)

@@ -151,10 +151,21 @@ func (e *Error) WithMsgKey(key string, args ...any) *Error {
 // WithDetails returns a clone attaching structured client-visible metadata
 // (for example, field-level validation errors or rate-limit quota context)
 // that the response layer serializes into R.Data. Never attach internal stack
-// traces or credentials here; wrap internal causes with Wrap/WrapT instead.
+// traces or credentials here; wrap internal causes with Wrap/WrapT or WithCause
+// instead.
 func (e *Error) WithDetails(details any) *Error {
 	clone := *e
 	clone.details = details
+	return &clone
+}
+
+// WithCause returns a clone wrapping err as the underlying cause while
+// preserving the receiver's code, reason, message, msgKey, HTTP status, and
+// details. Prefer this over Wrap when attaching a cause to a sentinel error
+// that carries a Reason (so errors.Is against the sentinel keeps working).
+func (e *Error) WithCause(err error) *Error {
+	clone := *e
+	clone.cause = err
 	return &clone
 }
 
