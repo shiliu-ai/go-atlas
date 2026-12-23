@@ -5,7 +5,7 @@ go 1.25.0
 replace github.com/shiliu-ai/go-atlas => ../..
 
 require (
-	github.com/shiliu-ai/go-atlas v0.10.1
+	github.com/shiliu-ai/go-atlas v0.10.2
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.65
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/sms v1.3.57
 	go.opentelemetry.io/otel v1.43.0
