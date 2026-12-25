@@ -488,7 +488,7 @@ roDB := database.NamedDB(ctx, "readonly", db)
 
 ### 缓存
 
-Redis 客户端，统一缓存接口（`Get` / `GetFound` / `Set` / `Del` / `Exists`），支持 Redis 6+ ACL `username` 与 TLS 1.2+，内置分布式锁、自动 OTel 命令/Pipeline 追踪与连接池指标采集。
+Redis 客户端，统一缓存接口（`Get` / `GetFound` / `GetOrLoad` / `Set` / `Del` / `Exists`），内置 `singleflight` 并发回源合并防击穿，支持 Redis 6+ ACL `username` 与 TLS 1.2+，内置分布式锁、自动 OTel 命令/Pipeline 追踪与连接池指标采集。
 
 ```go
 a := atlas.New("my-service",
@@ -500,6 +500,9 @@ a := atlas.New("my-service",
 redis := cache.Of(a)
 redis.Set(ctx, "key", "value", 5*time.Minute)
 val, found, err := redis.GetFound(ctx, "key")      // 区分 key 不存在与缓存空字符串
+val, err = redis.GetOrLoad(ctx, "hot", time.Minute, func(ctx context.Context) (string, error) {
+    return loadFromDB(ctx)                         // singleflight 合并并发穿透回源
+})
 
 // 分布式锁
 l := redis.NewLock("my-lock", 10*time.Second)

@@ -513,7 +513,7 @@ roDB := database.NamedDB(ctx, "readonly", db)
 
 ### Cache
 
-Redis client with unified cache interface (`Get` / `GetFound` / `Set` / `Del` / `Exists`), Redis 6+ ACL `username` and TLS 1.2+ support, distributed locking, automatic OTel command/pipeline spans, and connection pool metrics.
+Redis client with unified cache interface (`Get` / `GetFound` / `GetOrLoad` / `Set` / `Del` / `Exists`), singleflight cache-miss coalescing, Redis 6+ ACL `username` and TLS 1.2+ support, distributed locking, automatic OTel command/pipeline spans, and connection pool metrics.
 
 ```go
 a := atlas.New("my-service",
@@ -525,6 +525,9 @@ a := atlas.New("my-service",
 redis := cache.Of(a)
 redis.Set(ctx, "key", "value", 5*time.Minute)
 val, found, err := redis.GetFound(ctx, "key")      // distinguishes miss from empty string
+val, err = redis.GetOrLoad(ctx, "hot", time.Minute, func(ctx context.Context) (string, error) {
+    return loadFromDB(ctx)                         // singleflight coalesces concurrent misses
+})
 
 // Distributed lock
 l := redis.NewLock("my-lock", 10*time.Second)

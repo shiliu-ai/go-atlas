@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/metric"
+	"golang.org/x/sync/singleflight"
 )
 
 // RedisConfig holds Redis connection configuration.
@@ -29,6 +30,7 @@ type RedisConfig struct {
 // RedisCache implements Cache using Redis.
 type RedisCache struct {
 	client *redis.Client
+	sf     singleflight.Group
 
 	metricMu  sync.Mutex
 	metricReg metric.Registration
