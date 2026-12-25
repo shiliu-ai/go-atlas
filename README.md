@@ -243,6 +243,8 @@ httpclient:
   timeout: 5s
   max_retries: 2
   retry_wait: 500ms
+  # ssrf_guard: false             # enable for untrusted/user-supplied URLs or webhooks
+  # ssrf_allowed_cidrs: []        # optional CIDR/IP allowlist when ssrf_guard is true
 
 services:
   user-service:
@@ -602,7 +604,7 @@ err := serviceclient.Post(ctx, userSvc, "/v1/users", createReq, &created)
 
 ### HTTP Client
 
-Production-ready HTTP client with idempotent retries, exponential backoff, RFC 9110 `Retry-After` support on `429`/`503`, response-body size cap (`max_response_body_bytes`, default 10 MiB), redacted URL logging/tracing, OTel client spans & duration metrics, and trace propagation.
+Production-ready HTTP client with idempotent retries, exponential backoff, RFC 9110 `Retry-After` support on `429`/`503`, response-body size cap (`max_response_body_bytes`, default 10 MiB), optional dial-time SSRF guard (`ssrf_guard: true` or `httpclient.WithSSRFGuard()`, rejecting private/loopback/IMDS/CGNAT IPs post-DNS and non-http(s) schemes/redirects), redacted URL logging/tracing, OTel client spans & duration metrics, and trace propagation.
 
 ```go
 a := atlas.New("my-service", httpclient.Pillar())

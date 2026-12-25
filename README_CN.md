@@ -243,6 +243,8 @@ httpclient:
   timeout: 5s
   max_retries: 2
   retry_wait: 500ms
+  # ssrf_guard: false             # 请求用户提供的 URL 或 Webhook 回调时建议开启
+  # ssrf_allowed_cidrs: []        # ssrf_guard 开启时的可选 CIDR/IP 白名单
 
 services:
   user-service:
@@ -577,7 +579,7 @@ err := serviceclient.Post(ctx, userSvc, "/v1/users", createReq, &created)
 
 ### HTTP 客户端
 
-生产级 HTTP 客户端，内置幂等重试、指数退避、`429`/`503` 的 RFC 9110 `Retry-After` 遵循、响应体大小上限（`max_response_body_bytes`，默认 10 MiB）、敏感 URL 脱敏日志/追踪、OTel 客户端 Span 与耗时指标，以及链路追踪传播。
+生产级 HTTP 客户端，内置幂等重试、指数退避、`429`/`503` 的 RFC 9110 `Retry-After` 遵循、响应体大小上限（`max_response_body_bytes`，默认 10 MiB）、可选 Dial 阶段 SSRF 防护（`ssrf_guard: true` 或 `httpclient.WithSSRFGuard()`，在 DNS 解析后拦截私网/回环/云元数据 IMDS/CGNAT IP 及非 http(s) 协议与重定向绕过）、敏感 URL 脱敏日志/追踪、OTel 客户端 Span 与耗时指标，以及链路追踪传播。
 
 ```go
 a := atlas.New("my-service", httpclient.Pillar())

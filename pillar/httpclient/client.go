@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,18 @@ type Config struct {
 	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
 	MaxConnsPerHost     int           `mapstructure:"max_conns_per_host"`
 	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
+
+	// SSRFGuard enables dial-time SSRF protection: only http/https schemes are
+	// allowed, environment HTTP proxies are disabled on the managed transport,
+	// and resolved destination IPs in private, loopback, link-local (IMDS),
+	// CGNAT, multicast, or special-use ranges are rejected before connect(2).
+	// Default false so internal microservice calls (e.g. serviceclient) are
+	// unaffected; enable for outbound clients fetching user-supplied URLs or
+	// delivering webhooks.
+	SSRFGuard bool `mapstructure:"ssrf_guard"`
+	// SSRFAllowedCIDRs lists CIDR blocks or single IPs (e.g. "10.20.0.0/16")
+	// exempted from SSRFGuard. Ignored when SSRFGuard is false.
+	SSRFAllowedCIDRs []string `mapstructure:"ssrf_allowed_cidrs"`
 }
 
 type clientMetrics struct {
@@ -64,10 +77,13 @@ type clientMetrics struct {
 
 // Client is an HTTP client with timeout, retry, tracing, metrics, and logging.
 type Client struct {
-	http    *http.Client
-	cfg     Config
-	logger  log.Logger
-	metrics clientMetrics
+	http           *http.Client
+	cfg            Config
+	logger         log.Logger
+	metrics        clientMetrics
+	configErr      error
+	ssrfGuardOpt   bool
+	ssrfAllowedOpt []string
 }
 
 func (c *Client) recordDuration(ctx context.Context, method, host string, statusCode int, errorType string, d time.Duration) {
@@ -131,13 +147,30 @@ func NewClientWithTransport(cfg Config, transport http.RoundTripper, logger log.
 		logger = log.Global()
 	}
 
+	var (
+		configErr error
+		allowed   []netip.Prefix
+	)
+	if cfg.SSRFGuard {
+		allowed, configErr = parseAllowedPrefixes(cfg.SSRFAllowedCIDRs)
+	}
+
 	if transport == nil {
+		dialer := &net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		proxyFn := http.ProxyFromEnvironment
+		if cfg.SSRFGuard {
+			// Enforce IP checks inside net.Dialer.Control (post-DNS, pre-connect)
+			// and disable ambient HTTP_PROXY because a proxy resolves DNS on the
+			// proxy host and would bypass dial-level SSRF inspection.
+			dialer.Control = ssrfControl(allowed)
+			proxyFn = nil
+		}
 		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			Proxy:                 proxyFn,
+			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          cfg.MaxIdleConns,
 			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
@@ -148,13 +181,24 @@ func NewClientWithTransport(cfg Config, transport http.RoundTripper, logger log.
 		}
 	}
 
+	httpClient := &http.Client{Transport: transport}
+	if cfg.SSRFGuard {
+		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return validateSSRFScheme(req.URL)
+		}
+	}
+
 	return &Client{
 		// Timeout is enforced per attempt in Do() when the caller's context
 		// has no deadline, so explicit caller deadlines (e.g.
 		// serviceclient.WithTimeout(30s)) can both tighten and extend timeouts.
-		http:   &http.Client{Transport: transport},
-		cfg:    cfg,
-		logger: logger,
+		http:      httpClient,
+		cfg:       cfg,
+		logger:    logger,
+		configErr: configErr,
 	}
 }
 
@@ -217,6 +261,14 @@ var idempotentMethods = map[string]bool{
 func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, errors.New("httpclient: nil request or URL")
+	}
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
+	if c.cfg.SSRFGuard {
+		if err := validateSSRFScheme(req.URL); err != nil {
+			return nil, err
+		}
 	}
 	safeURL := redact.URL(req.URL)
 
@@ -284,13 +336,20 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			}
 			latency := time.Since(start)
 			lastErr = err
-			c.recordDuration(ctx, req.Method, req.URL.Hostname(), 0, "transport_error", latency)
+			errType := "transport_error"
+			if errors.Is(err, ErrSSRFBlocked) {
+				errType = "ssrf_blocked"
+			}
+			c.recordDuration(ctx, req.Method, req.URL.Hostname(), 0, errType, latency)
 			c.logger.Warn(ctx, "httpclient request failed",
 				log.F("method", req.Method),
 				log.F("url", safeURL),
 				log.F("attempt", i+1),
 				log.F("error", err),
 			)
+			if errors.Is(err, ErrSSRFBlocked) {
+				break
+			}
 			// A connection-level error may mean the request already reached the
 			// server and it is mid-processing (e.g. a client timeout after the
 			// request was sent). Retrying a non-idempotent method here can
